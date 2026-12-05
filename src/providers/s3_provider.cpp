@@ -164,6 +164,26 @@ std::string S3Provider::CanonicalUri(const std::string& objectKey) const {
     return uri;
 }
 
+// Keep the server's own words: an S3 error body's <Code>/<Message>, and LuaCloud's account notice header.
+void S3Provider::NoteResponse(const HttpUtil::HttpResp& resp) {
+    auto tag = [&](const char* name) {
+        std::string open = std::string("<") + name + ">", close = std::string("</") + name + ">";
+        size_t a = resp.body.find(open);
+        if (a == std::string::npos) return std::string();
+        a += open.size();
+        size_t b = resp.body.find(close, a);
+        return b == std::string::npos ? std::string() : resp.body.substr(a, b - a);
+    };
+    std::lock_guard<std::mutex> l(m_noteMu);
+    auto it = resp.headers.find("x-luacloud-notice");
+    if (it != resp.headers.end()) m_notice = it->second;
+    else if (resp.status >= 200 && resp.status < 300) m_notice.clear(); // notice lifted (e.g. Supporter renewed)
+    if (resp.status >= 300 && resp.status != 404) {
+        std::string msg = tag("Message");
+        m_lastError = msg.empty() ? "HTTP " + std::to_string(resp.status) : msg;
+    }
+}
+
 HttpUtil::HttpResp S3Provider::SignedRequest(
         const char* method, const std::string& objectKey,
         const std::string& canonicalQuery, const std::string& body,
@@ -225,6 +245,7 @@ HttpUtil::HttpResp S3Provider::SignedRequest(
             headers.push_back(h.first + ": " + h.second);
 
         resp = m_transport->RequestUrl(method, url, body, headers);
+        NoteResponse(resp);
 
         // 404 is a normal existence-check answer; only log unexpected statuses.
         if ((resp.status < 200 || resp.status >= 300) && resp.status != 404) {

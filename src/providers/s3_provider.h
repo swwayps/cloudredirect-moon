@@ -7,6 +7,7 @@
 #include <utility>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 class S3Provider : public ICloudProvider {
 public:
@@ -34,6 +35,9 @@ public:
 
     const std::string& LastUploadVersionId() const { return m_lastUploadVersionId; }
 
+    std::string LastError() const override { std::lock_guard<std::mutex> l(m_noteMu); return m_lastError; }
+    std::string Notice() const override { std::lock_guard<std::mutex> l(m_noteMu); return m_notice; }
+
 protected:
     virtual bool ParseExtraCredentials(const std::string& /*json*/) { return true; }
     virtual std::string DefaultEndpoint() const { return {}; }
@@ -59,6 +63,12 @@ protected:
     bool m_sendChecksum = true;
 
     std::unique_ptr<IHttpTransport> m_transport;
+
+    // Written from SignedRequest, which runs on several worker threads in the DLL.
+    mutable std::mutex m_noteMu;
+    std::string m_lastError;
+    std::string m_notice;
+    void NoteResponse(const HttpUtil::HttpResp& resp);
 
 private:
     std::string ToObjectKey(const std::string& relPath) const;

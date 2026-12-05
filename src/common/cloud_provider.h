@@ -127,6 +127,11 @@ public:
         return {};
     }
 
+    // Why the last request failed, as the server put it (e.g. an S3 <Message>). Empty if unknown.
+    virtual std::string LastError() const { return {}; }
+    // A standing notice from the server about this account (LuaCloud: read-only, storage full). Empty if none.
+    virtual std::string Notice() const { return {}; }
+
     virtual bool SupportsVersioning() const { return false; }
 
     virtual bool ListVersions(const std::string& /*path*/,
