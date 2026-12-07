@@ -434,20 +434,28 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                 }
             }
 
-            std::string id = FindDriveFolder(seg, current);
-            if (id.empty()) {
-                if (!create) return LookupStatus::Missing;
-                if (!createLock.owns_lock()) createLock.lock();
-                // Re-check cache after acquiring the creation lock.
-                {
-                    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
-                    auto it = m_folders.find(cacheKey);
-                    if (it != m_folders.end()) {
-                        current = it->second;
-                        start = (slash != std::string::npos) ? slash + 1 : relDir.size();
-                        continue;
-                    }
+            // Serialize cache-miss lookups so concurrent downloads under the same
+            // app folder do not issue duplicate Drive queries for 'blobs' etc.,
+            // and preserve LookupStatus::Error on HTTP 403/429 instead of turning
+            // transient failures into Missing.
+            if (!createLock.owns_lock()) createLock.lock();
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+                auto it = m_folders.find(cacheKey);
+                if (it != m_folders.end()) {
+                    current = it->second;
+                    start = (slash != std::string::npos) ? slash + 1 : relDir.size();
+                    continue;
                 }
+            }
+
+            std::string id;
+            auto lookupStatus = FindDriveFolderStatus(seg, current, &id);
+            if (lookupStatus == LookupStatus::Error) {
+                return LookupStatus::Error;
+            }
+            if (lookupStatus == LookupStatus::Missing) {
+                if (!create) return LookupStatus::Missing;
                 id = CreateDriveFolder(seg, current);
             }
             if (id.empty()) return LookupStatus::Error;

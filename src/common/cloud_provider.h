@@ -22,6 +22,10 @@ public:
 
     virtual bool IsAuthenticated() const = 0;
 
+    // True while observing a shared rate-limit cooldown (HTTP 429 / 403
+    // rateLimitExceeded); callers should avoid cascading fallback probes.
+    virtual bool IsRateLimitCoolingDown() const { return false; }
+
     virtual bool Upload(const std::string& path,
                         const uint8_t* data, size_t len) = 0;
 

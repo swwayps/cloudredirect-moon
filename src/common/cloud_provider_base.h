@@ -103,6 +103,7 @@ public:
     bool Init(const std::string& configPath) override;
     void Shutdown() override;
     bool IsAuthenticated() const override;
+    bool IsRateLimitCoolingDown() const override;
 
     // Utility
 
@@ -142,6 +143,8 @@ protected:
     int64_t m_lastRefreshFailTime = 0;
     static constexpr int64_t REFRESH_BACKOFF_SECS = 30;
     std::atomic<uint64_t> m_lastApiCallTick{0};
+    std::atomic<int64_t> m_rateLimitUntilMs{0};
+    std::atomic<int> m_consecutiveRateLimits{0};
     bool m_initialized = false;
     AuthFailureCallback m_authFailureCb;
 

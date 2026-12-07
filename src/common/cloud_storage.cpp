@@ -1492,9 +1492,9 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             }
 
             // Fallback: index miss or download failed -- try each path variant.
-
+            // Skip cascading fallback probes while the provider is in a rate-limit cooldown.
             // 1. Canonical: blobs/{filename}/{sha}
-            if (g_provider->Download(canonicalPath, data)) {
+            if (!g_provider->IsRateLimitCoolingDown() && g_provider->Download(canonicalPath, data)) {
                 // SHA verification: provider should serve content matching
                 // the SHA-addressed path. Mismatch indicates provider corruption or bug.
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
@@ -1518,7 +1518,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
 
             // 2. Legacy CAS layout: blobs/{sha} (from previous SHA-only CAS).
             std::string legacyShaPath = CloudBlobPathBySHA(accountId, appId, shaHex);
-            if (g_provider->Download(legacyShaPath, data)) {
+            if (!g_provider->IsRateLimitCoolingDown() && g_provider->Download(legacyShaPath, data)) {
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
                     LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy CAS path %s: expected=%s actual=%s, rejecting",
@@ -1554,7 +1554,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
 
             // 3. Pre-CAS legacy: blobs/{filename}
             std::string legacyPath = CloudBlobPath(accountId, appId, filename);
-            if (g_provider->Download(legacyPath, data)) {
+            if (!g_provider->IsRateLimitCoolingDown() && g_provider->Download(legacyPath, data)) {
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
                     LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy path %s: expected=%s actual=%s, rejecting",

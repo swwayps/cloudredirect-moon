@@ -224,6 +224,15 @@ HttpResp CloudProviderBase::AuthenticatedGetWithRedirect(const std::string& path
 
 // ── API request with retry ─────────────────────────────────────────────────
 
+static int64_t ProviderSteadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool CloudProviderBase::IsRateLimitCoolingDown() const {
+    return ProviderSteadyNowMs() < m_rateLimitUntilMs.load(std::memory_order_acquire);
+}
+
 HttpResp CloudProviderBase::ApiGet(const std::string& path) {
     return ApiRequest("GET", path, {}, {});
 }
@@ -231,14 +240,29 @@ HttpResp CloudProviderBase::ApiGet(const std::string& path) {
 HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& path,
                                         const std::string& body,
                                         const std::string& contentType) {
-    // Exponential backoff with jitter: base 1s, factor 2x, up to 5 attempts.
-    // Retries on rate-limit (429 / 403+rateLimitExceeded) AND timeout (HTTP 0).
+    // Shared cooldown: once any thread hits HTTP 429 / 403 rateLimitExceeded,
+    // fail fast across all threads so the per-minute API quota can refill
+    // instead of being kept permanently saturated by concurrent retries.
+    if (IsRateLimitCoolingDown()) {
+        HttpResp cooled;
+        cooled.status = 429;
+        cooled.body = "rate limit cooldown";
+        return cooled;
+    }
+
+    // Exponential backoff with jitter for transient timeouts (HTTP 0).
     static constexpr int kMaxAttempts = 5;
     static thread_local std::mt19937 rng{std::random_device{}()};
 
     HttpResp lastResp;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (attempt > 0) {
+            if (IsRateLimitCoolingDown()) {
+                HttpResp cooled;
+                cooled.status = 429;
+                cooled.body = "rate limit cooldown";
+                return cooled;
+            }
             int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
             int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
             int delayMs = baseMs + jitter;
@@ -263,12 +287,27 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         }
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
         bool timedOut = (lastResp.status == 0);
-        if (!rateLimited && !timedOut) return lastResp;
-        if (rateLimited)
+        if (!rateLimited && !timedOut) {
+            if (lastResp.status >= 200 && lastResp.status < 500)
+                m_consecutiveRateLimits.store(0, std::memory_order_relaxed);
+            return lastResp;
+        }
+        if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
-        LOG("%s %s (%s attempt %d, HTTP %d), retrying",
-            LogTag(), rateLimited ? "Rate limited" : "Timeout",
-            method, attempt + 1, lastResp.status);
+            int streak = m_consecutiveRateLimits.fetch_add(1, std::memory_order_relaxed) + 1;
+            int64_t cooldownMs = (std::min)(static_cast<int64_t>(60000),
+                                            static_cast<int64_t>(15000) * streak);
+            int64_t until = ProviderSteadyNowMs() + cooldownMs;
+            int64_t prev = m_rateLimitUntilMs.load(std::memory_order_relaxed);
+            while (prev < until &&
+                   !m_rateLimitUntilMs.compare_exchange_weak(
+                       prev, until, std::memory_order_release, std::memory_order_relaxed)) {}
+            LOG("%s Rate limited (%s HTTP %d), pausing API calls for %llds",
+                LogTag(), method, lastResp.status, (long long)(cooldownMs / 1000));
+            return lastResp;
+        }
+        LOG("%s Timeout (%s attempt %d, HTTP %d), retrying",
+            LogTag(), method, attempt + 1, lastResp.status);
     }
     LOG("%s Retries exhausted for %s %s (HTTP %d)", LogTag(), method, path.c_str(), lastResp.status);
     return lastResp;
