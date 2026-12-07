@@ -46,6 +46,9 @@ static CloudPushAllFn g_cloudPushAll;
 static CloudPullLegacyFn g_cloudPullLegacy;
 // Reads a single first-format playtime blob (Playtime/<appId>.bin) from the cloud.
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
+// Bulk discovery hooks for one-shot legacy migrations (avoids N-app request storms).
+static CloudDiscoverLegacyStatsFn g_cloudDiscoverLegacyStats;
+static CloudListLegacyPlaytimeFn g_cloudListLegacyPlaytime;
 
 // Cached account blob (appId -> stats JSON). Guarded by g_mutex.
 static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
@@ -118,6 +121,13 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
     g_cloudPushAll = std::move(pushAll);
     g_cloudPullLegacy = std::move(pullLegacy);
     g_cloudPullLegacyPlaytime = std::move(pullLegacyPlaytime);
+}
+
+void SetLegacyDiscoveryProviders(CloudDiscoverLegacyStatsFn discoverStats,
+                                 CloudListLegacyPlaytimeFn listPlaytime) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_cloudDiscoverLegacyStats = std::move(discoverStats);
+    g_cloudListLegacyPlaytime = std::move(listPlaytime);
 }
 
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
@@ -733,6 +743,8 @@ void ResetForTesting() {
     g_accountBlobDirty = false;
     g_lastSeenAccountId = 0;
     g_diskAccountId = 0;
+    g_cloudDiscoverLegacyStats = nullptr;
+    g_cloudListLegacyPlaytime = nullptr;
 }
 
 // Import native UserGameStats + schema blobs. Caller holds g_mutex.
@@ -1828,18 +1840,57 @@ void ResetStats(uint32_t appId) {
 
 // Migrate legacy per-app blobs into the consolidated account blob.
 static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
+    CloudDiscoverLegacyStatsFn discoverLegacy;
     CloudPullLegacyFn pullLegacy;
     std::vector<uint32_t> missing;
+    std::unordered_set<uint32_t> missingSet;
+    fs::path donePath;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_cloudPullLegacy) return;
+        if (!g_cloudDiscoverLegacyStats && !g_cloudPullLegacy) return;
+        EnsureAccountDir();
+        donePath = FileUtil::Utf8ToPath(AccountStatsDir()) / ".legacy_stats_migrated_v1";
+        std::error_code ec;
+        if (fs::exists(donePath, ec)) return;
+        discoverLegacy = g_cloudDiscoverLegacyStats;
         pullLegacy = g_cloudPullLegacy;
         for (uint32_t appId : appIds) {
             if (appId == 0) continue;
-            if (g_cloudBlobByApp.find(appId) == g_cloudBlobByApp.end())
+            if (g_cloudBlobByApp.find(appId) == g_cloudBlobByApp.end()) {
                 missing.push_back(appId);
+                missingSet.insert(appId);
+            }
         }
     }
+    if (missing.empty()) {
+        std::ofstream(donePath.string(), std::ios::trunc) << "1";
+        return;
+    }
+
+    if (discoverLegacy) {
+        std::unordered_map<uint32_t, std::string> discovered;
+        if (!discoverLegacy(discovered)) {
+            LOG("[Stats] Legacy stats discovery deferred (transient provider error)");
+            return;
+        }
+        size_t migrated = 0;
+        for (const auto& [appId, legacy] : discovered) {
+            if (!missingSet.count(appId) || legacy.empty()) continue;
+            AppStats parsed;
+            if (!ParseAppStatsJson(legacy, parsed)) continue;
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (g_cloudBlobByApp.find(appId) != g_cloudBlobByApp.end()) continue;
+            g_cloudBlobByApp[appId] = legacy;
+            g_accountBlobDirty = true;
+            ++migrated;
+            LOG("[Stats] Migrated legacy per-app blob for app %u (forever=%u)",
+                appId, parsed.playtime.minutesForever);
+        }
+        std::ofstream(donePath.string(), std::ios::trunc) << "1";
+        LOG("[Stats] Legacy per-app stats migration complete (%zu migrated)", migrated);
+        return;
+    }
+
     for (uint32_t appId : missing) {
         std::string legacy = pullLegacy(appId);   // network, off-lock
         if (legacy.empty()) continue;
@@ -1853,6 +1904,7 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
         LOG("[Stats] Migrated legacy per-app blob for app %u (forever=%u)",
             appId, parsed.playtime.minutesForever);
     }
+    std::ofstream(donePath.string(), std::ios::trunc) << "1";
 }
 
 // Parse the first-format playtime JSON ({"LastPlayed","Playtime","Playtime2wks"}).
@@ -1964,14 +2016,43 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     if (!pass1Done)
         std::ofstream(donePath.string(), std::ios::trunc) << "1";
 
-    // Pass 2: cloud copies (the .bin may exist only in the cloud). Per-app guarded:
-    // skip apps already recovered, retry the rest. Max-merge prefers higher local/cloud.
+    // Pass 2: cloud copies (the .bin may exist only in the cloud). Prefer a single
+    // cloud listing of Playtime/ over per-app probes; mark done once complete.
     CloudPullLegacyPlaytimeFn pullPt;
+    CloudListLegacyPlaytimeFn listPt;
+    fs::path cloudDonePath;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         pullPt = g_cloudPullLegacyPlaytime;
+        listPt = g_cloudListLegacyPlaytime;
+        EnsureAccountDir();
+        cloudDonePath = FileUtil::Utf8ToPath(AccountStatsDir()) / ".legacy_pt_cloud_v2_done";
     }
     if (!pullPt) return;
+    ec.clear();
+    if (fs::exists(cloudDonePath, ec)) return;
+
+    std::vector<uint32_t> cloudTargets = appIds;
+    bool listedAuthoritatively = false;
+    if (listPt) {
+        std::vector<uint32_t> present;
+        if (!listPt(present)) {
+            LOG("[Stats] Legacy playtime cloud listing deferred (transient provider error)");
+            return;
+        }
+        listedAuthoritatively = true;
+        std::unordered_set<uint32_t> eligibleSet(appIds.begin(), appIds.end());
+        cloudTargets.clear();
+        for (uint32_t id : present) {
+            if (id != 0 && eligibleSet.count(id)) cloudTargets.push_back(id);
+        }
+        if (cloudTargets.empty()) {
+            std::ofstream(cloudDonePath.string(), std::ios::trunc) << "1";
+            LOG("[Stats] Legacy playtime cloud migration complete (0 blobs present)");
+            return;
+        }
+    }
+
     ec.clear();   // ec was threaded through pass-1 fs calls; only trust it fresh
     fs::create_directories(cloudMarkerDir, ec);
     if (ec) {
@@ -1985,7 +2066,8 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     // so far (retry next launch). After kMaxTries empties we stop -- the format is
     // frozen, so a missing bin won't appear.
     static const int kMaxTries = 8;
-    for (uint32_t appId : appIds) {
+    bool allResolved = true;
+    for (uint32_t appId : cloudTargets) {
         if (appId == 0) continue;
         fs::path mk = cloudMarkerDir / std::to_string(appId);
         int tries = 0;
@@ -2000,6 +2082,7 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
         }
         std::string json = pullPt(appId);          // network, off-lock
         if (json.empty()) {
+            allResolved = false;
             if (++tries >= kMaxTries)
                 std::ofstream(mk.string(), std::ios::trunc) << "done";  // give up
             else
@@ -2011,6 +2094,10 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
             ApplyLegacyPlaytime(appId, mins, lastPlayed, twoWks);
         std::ofstream(mk.string(), std::ios::trunc) << "done";          // recovered
         LOG("[Stats] Cloud legacy playtime recovered app %u (%u min)", appId, mins);
+    }
+    if (listedAuthoritatively && allResolved) {
+        std::ofstream(cloudDonePath.string(), std::ios::trunc) << "1";
+        LOG("[Stats] Legacy playtime cloud migration complete (%zu app(s))", cloudTargets.size());
     }
 }
 

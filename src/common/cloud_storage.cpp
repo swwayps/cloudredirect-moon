@@ -684,6 +684,81 @@ bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     return g_provider->Download(path, outData) && !outData.empty();
 }
 
+bool DiscoverLegacyStatsBlobs(uint32_t accountId,
+                              std::unordered_map<uint32_t, std::string>& outBlobs) {
+    outBlobs.clear();
+    InflightSyncScope guard;
+    if (!guard) return false;
+    if (accountId == 0 || !g_provider || !g_provider->IsAuthenticated()) return false;
+
+    bool supported = false;
+    auto hits = g_provider->SearchByName("stats.json", &supported);
+    if (supported) {
+        for (const auto& h : hits) {
+            size_t s1 = h.path.find('/');
+            if (s1 == std::string::npos) continue;
+            size_t s2 = h.path.find('/', s1 + 1);
+            if (s2 == std::string::npos) continue;
+            uint32_t parsedAcct = 0, parsedApp = 0;
+            if (!ParseU32(h.path.substr(0, s1), parsedAcct)) continue;
+            if (!ParseU32(h.path.substr(s1 + 1, s2 - s1 - 1), parsedApp)) continue;
+            if (parsedAcct != accountId || parsedApp == 0 || h.content.empty()) continue;
+            outBlobs[parsedApp] = std::string(
+                reinterpret_cast<const char*>(h.content.data()), h.content.size());
+        }
+        return true;
+    }
+
+    // Providers that natively implement SearchByName set supported=false on HTTP
+    // errors (e.g. 403 rate limit). Do not fall back to recursive account walks.
+    const std::string provName = g_provider->Name();
+    if (provName == "Google Drive" || provName == "OneDrive") return false;
+
+    std::vector<std::string> folders;
+    bool complete = false;
+    if (!g_provider->ListSubfoldersChecked(std::to_string(accountId) + "/", folders, &complete) ||
+        !complete) {
+        return false;
+    }
+    for (const auto& folder : folders) {
+        uint32_t appId = 0;
+        if (!ParseU32(folder, appId) || appId == 0) continue;
+        std::vector<uint8_t> data;
+        if (DownloadCloudMetadataWithLegacyFallback(accountId, appId, "stats.json", nullptr, data) &&
+            !data.empty()) {
+            outBlobs[appId] = std::string(
+                reinterpret_cast<const char*>(data.data()), data.size());
+        }
+    }
+    return true;
+}
+
+bool ListLegacyPlaytimeAppIds(uint32_t accountId, std::vector<uint32_t>& outAppIds) {
+    outAppIds.clear();
+    InflightSyncScope guard;
+    if (!guard) return false;
+    if (accountId == 0 || !g_provider || !g_provider->IsAuthenticated()) return false;
+
+    std::string prefix = std::to_string(accountId) + "/" +
+                         std::to_string(CloudIntercept::kAccountScopeAppId) +
+                         "/blobs/Playtime/";
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    if (!g_provider->ListChecked(prefix, files, &complete) || !complete) {
+        return false;
+    }
+    for (const auto& f : files) {
+        size_t slash = f.path.rfind('/');
+        std::string name = (slash == std::string::npos) ? f.path : f.path.substr(slash + 1);
+        if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".bin") != 0) continue;
+        uint32_t appId = 0;
+        if (ParseU32(name.substr(0, name.size() - 4), appId) && appId != 0) {
+            outAppIds.push_back(appId);
+        }
+    }
+    return true;
+}
+
 static void EnqueueCloudDelete(const std::string& cloudPath) {
     CloudWorkQueue::WorkItem wi;
     wi.type = CloudWorkQueue::WorkItem::Delete;

@@ -138,9 +138,15 @@ void ShutdownRpcHandlers() {
 static std::unordered_set<uint64_t> g_fullManifestSentApps;
 static std::mutex g_fullManifestSentMutex;
 
-// Per-(account, app) cached CN and buildId for the fast repeat-call path.
+// Per-(account, app) cached CN, buildId, and steady_clock timestamp for the fast repeat-call path.
 static std::unordered_map<uint64_t, uint64_t> g_cachedCloudCN;
 static std::unordered_map<uint64_t, uint64_t> g_cachedAppBuildIdHwm;
+static std::unordered_map<uint64_t, int64_t> g_fullManifestSentAtMs;
+
+static int64_t SteadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 static uint64_t GetCachedCloudCN(uint32_t accountId, uint32_t appId) {
     auto it = g_cachedCloudCN.find(MakeAppAccountKey(accountId, appId));
@@ -580,17 +586,24 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         bool repeatCall = false;
         uint64_t cachedCN = 0;
         uint64_t cachedBuildId = 0;
+        int64_t sentAtMs = 0;
         {
             std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
             if (g_fullManifestSentApps.count(cacheKey) > 0) {
                 repeatCall = true;
                 cachedCN = GetCachedCloudCN(accountId, appId);
                 cachedBuildId = GetCachedAppBuildIdHwm(accountId, appId);
+                auto it = g_fullManifestSentAtMs.find(cacheKey);
+                if (it != g_fullManifestSentAtMs.end()) sentAtMs = it->second;
             }
         }
         if (repeatCall) {
-            // CN probe; on change, invalidate cache and fall through to full fetch.
-            bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0;
+            // Skip redundant CN network probe when Steam immediately repeats
+            // GetAppFileChangelist within a few seconds of a fresh full manifest.
+            static constexpr int64_t kCnProbeFreshnessMs = 5000;
+            const int64_t ageMs = (sentAtMs > 0) ? (SteadyNowMs() - sentAtMs) : kCnProbeFreshnessMs;
+            bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0 &&
+                               (ageMs < 0 || ageMs >= kCnProbeFreshnessMs);
             uint64_t remoteCN = probeNeeded
                 ? CloudStorage::FetchCloudCN(accountId, appId) : cachedCN;
             if (probeNeeded && remoteCN == 0) {
@@ -601,6 +614,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 g_fullManifestSentApps.erase(cacheKey);
                 g_cachedCloudCN.erase(cacheKey);
                 g_cachedAppBuildIdHwm.erase(cacheKey);
+                g_fullManifestSentAtMs.erase(cacheKey);
                 // Fall through to full fetch below
             } else if (remoteCN != cachedCN) {
                 LOG("[NS-CL] GetAppFileChangelist app=%u: remote CN=%llu differs from cached CN=%llu, invalidating cache",
@@ -609,8 +623,13 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 g_fullManifestSentApps.erase(cacheKey);
                 g_cachedCloudCN.erase(cacheKey);
                 g_cachedAppBuildIdHwm.erase(cacheKey);
+                g_fullManifestSentAtMs.erase(cacheKey);
                 // Fall through to full fetch below
             } else {
+                if (probeNeeded) {
+                    std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+                    g_fullManifestSentAtMs[cacheKey] = SteadyNowMs();
+                }
                 LOG("[NS-CL] GetAppFileChangelist app=%u: repeat call, CN unchanged (%llu), returning cached empty delta",
                     appId, cachedCN);
                 PB::Writer body;
@@ -823,6 +842,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                     g_fullManifestSentApps.insert(cacheKey);
                     g_cachedCloudCN[cacheKey] = cloudCN;
                     g_cachedAppBuildIdHwm[cacheKey] = appBuildIdHwm;
+                    g_fullManifestSentAtMs[cacheKey] = SteadyNowMs();
                 }
                 LOG("[NS-CL] GetAppFileChangelist app=%u: returning full manifest (%zu files) at CN=%llu (clientCN=%llu)",
                     appId, files.size(), cloudCN, clientChangeNumber);
@@ -855,6 +875,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             g_fullManifestSentApps.insert(cacheKey);
             g_cachedCloudCN[cacheKey] = serverChangeNumber;
             g_cachedAppBuildIdHwm[cacheKey] = appBuildIdHwm;
+            g_fullManifestSentAtMs[cacheKey] = SteadyNowMs();
         }
     }
 

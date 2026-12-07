@@ -35,6 +35,51 @@ int main() {
     StatsStore::SetEligibilityPredicate([](uint32_t) { return false; });
     check(StatsStore::GetTrackedApps().empty(), "losing eligibility stops delivery without deleting history");
     check(fs::exists(root / "stats/77/12345.json"), "private backup stays on disk");
+
+    // Verify bulk legacy discovery avoids per-app probes and persists one-shot markers.
+    StatsStore::ResetForTesting();
+    StatsStore::SetAccountIdProvider([] { return 88; });
+    StatsStore::SetNamespacePredicate([](uint32_t) { return true; });
+    StatsStore::SetEligibilityPredicate([](uint32_t) { return true; });
+    int pullLegacyCalls = 0;
+    int pullLegacyPtCalls = 0;
+    int discoverCalls = 0;
+    int listPtCalls = 0;
+    bool failDiscovery = true;
+    StatsStore::SetCloudProvider(
+        [](std::unordered_map<uint32_t, std::string>&) { return true; },
+        [](const std::unordered_map<uint32_t, std::string>&) {},
+        [&](uint32_t) { ++pullLegacyCalls; return std::string(); },
+        [&](uint32_t) { ++pullLegacyPtCalls; return std::string(); });
+    StatsStore::SetLegacyDiscoveryProviders(
+        [&](std::unordered_map<uint32_t, std::string>& out) {
+            ++discoverCalls;
+            if (failDiscovery) return false;
+            out.clear();
+            return true;
+        },
+        [&](std::vector<uint32_t>& out) {
+            ++listPtCalls;
+            if (failDiscovery) return false;
+            out.clear();
+            return true;
+        });
+    StatsStore::SeedApps({1001, 1002, 1003});
+    check(discoverCalls == 1 && listPtCalls == 1, "transient discovery failure invoked bulk probes once");
+    check(pullLegacyCalls == 0 && pullLegacyPtCalls == 0, "bulk discovery never falls back to N-app probes");
+    check(!fs::exists(root / "stats/88/.legacy_stats_migrated_v1"), "transient stats error does not mark done");
+    check(!fs::exists(root / "stats/88/.legacy_pt_cloud_v2_done"), "transient playtime error does not mark done");
+
+    failDiscovery = false;
+    StatsStore::SeedApps({1001, 1002, 1003});
+    check(discoverCalls == 2 && listPtCalls == 2, "successful retry runs bulk discovery once");
+    check(fs::exists(root / "stats/88/.legacy_stats_migrated_v1"), "stats marker persisted after clean discovery");
+    check(fs::exists(root / "stats/88/.legacy_pt_cloud_v2_done"), "playtime marker persisted after clean listing");
+
+    StatsStore::SeedApps({1001, 1002, 1003});
+    check(discoverCalls == 2 && listPtCalls == 2, "subsequent launches skip completed legacy discovery");
+    check(pullLegacyCalls == 0 && pullLegacyPtCalls == 0, "subsequent launches make zero per-app legacy probes");
+
     StatsStore::ResetForTesting();
     fs::remove_all(root);
     return failures ? 1 : 0;

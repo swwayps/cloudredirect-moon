@@ -19,9 +19,16 @@ using CloudPushAllFn =
 using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
 // Read one legacy Playtime/<appId>.bin for migration recovery.
 using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
+// Bulk discovery callbacks used to avoid N-app per-launch cloud probes during migration.
+using CloudDiscoverLegacyStatsFn =
+    std::function<bool(std::unordered_map<uint32_t, std::string>& out)>;
+using CloudListLegacyPlaytimeFn =
+    std::function<bool(std::vector<uint32_t>& outAppIds)>;
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy = nullptr,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);
+void SetLegacyDiscoveryProviders(CloudDiscoverLegacyStatsFn discoverStats,
+                                 CloudListLegacyPlaytimeFn listPlaytime);
 
 // Merge strategies for stat values (mirrors Steam's resolution_method + type_int).
 enum class StatMerge : uint8_t {

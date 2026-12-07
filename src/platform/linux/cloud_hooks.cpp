@@ -546,6 +546,17 @@ static void EnsureInitialized() {
                     return std::string(reinterpret_cast<const char*>(data.data()), data.size());
                 return std::string();
             });
+        StatsStore::SetLegacyDiscoveryProviders(
+            [](std::unordered_map<uint32_t, std::string>& out) -> bool {
+                uint32_t accountId = CloudIntercept::GetAccountId();
+                if (accountId == 0) return false;
+                return CloudStorage::DiscoverLegacyStatsBlobs(accountId, out);
+            },
+            [](std::vector<uint32_t>& outAppIds) -> bool {
+                uint32_t accountId = CloudIntercept::GetAccountId();
+                if (accountId == 0) return false;
+                return CloudStorage::ListLegacyPlaytimeAppIds(accountId, outAppIds);
+            });
         // Track playtime/stats for namespace (lua) apps only -- real owned games
         // must never have their playtime recorded or synced.
         StatsHandlers::SetNamespacePredicate(

@@ -4777,6 +4777,17 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 return std::string(reinterpret_cast<const char*>(data.data()), data.size());
             return std::string();
         });
+    StatsStore::SetLegacyDiscoveryProviders(
+        [](std::unordered_map<uint32_t, std::string>& out) -> bool {
+            uint32_t accountId = GetAccountId();
+            if (accountId == 0) return false;
+            return CloudStorage::DiscoverLegacyStatsBlobs(accountId, out);
+        },
+        [](std::vector<uint32_t>& outAppIds) -> bool {
+            uint32_t accountId = GetAccountId();
+            if (accountId == 0) return false;
+            return CloudStorage::ListLegacyPlaytimeAppIds(accountId, outAppIds);
+        });
     // Restrict all playtime/stats tracking to namespace/lua apps only -- real
     // owned games must never have their playtime recorded or synced.
     StatsHandlers::SetNamespacePredicate([](uint32_t appId) { return IsNamespaceApp(appId); });
