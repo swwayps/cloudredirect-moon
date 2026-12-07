@@ -49,8 +49,13 @@ int main(void) {
 }
 EOF
 
-"$compiler" -m32 -shared -fPIC "$tmp/interpose.c" -ldl -o "$tmp/interpose.so"
-"$compiler" -m32 "$tmp/steam.c" -o "$tmp/steam"
+arch_flag=""
+if file -b "$library" | grep -q "ELF 32-bit"; then
+    arch_flag="-m32"
+fi
+
+"$compiler" ${arch_flag:+$arch_flag} -shared -fPIC "$tmp/interpose.c" -ldl -o "$tmp/interpose.so"
+"$compiler" ${arch_flag:+$arch_flag} "$tmp/steam.c" -o "$tmp/steam"
 mkdir -p "$tmp/home"
 
 status=0

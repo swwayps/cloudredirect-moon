@@ -1,6 +1,7 @@
 #include "vtable_hook.h"
 #include "init_stop.h"
 #include "log.h"
+#include "safe_mem.h"
 
 #include <chrono>
 #include <cstdio>
@@ -189,17 +190,10 @@ uintptr_t VtableHook::FindSteamclient(size_t& outSize)
     return base;
 }
 
-// Safe memory probe using write() to /dev/null -- avoids SIGSEGV
+// Safe memory probe using SafeMem::CanRead (write() to /dev/null -- avoids SIGSEGV)
 static bool CanReadMemory(const void* addr, size_t len)
 {
-    static std::once_flag devnullOnce;
-    static int devnull = -1;
-    std::call_once(devnullOnce, []() {
-        devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    });
-    if (devnull < 0)
-        return false;
-    return (write(devnull, addr, len) == (ssize_t)len);
+    return SafeMem::CanRead(addr, len);
 }
 
 // Scan readable ranges within steamclient for a byte sequence.
@@ -214,6 +208,8 @@ static const uint8_t* FindBytes(const void* needle, size_t needleLen,
             continue;
         size_t rangeSize = range.end - range.start;
         if (rangeSize < needleLen) continue;
+        if (!CanReadMemory(reinterpret_cast<const void*>(range.start), rangeSize))
+            continue;
 
         // memchr on the first byte, then confirm: the module is ~47 MiB and this
         // runs on every scan attempt, so a byte-at-a-time memcmp is wasteful.
@@ -245,6 +241,8 @@ static const uintptr_t* FindPointerValue(uintptr_t primary, uintptr_t fallback,
         for (const MemRange& range : g_readableRanges)
         {
             if (range.end <= steamBase || range.start >= steamBase + steamSize)
+                continue;
+            if (!CanReadMemory(reinterpret_cast<const void*>(range.start), range.end - range.start))
                 continue;
 
             const uintptr_t* scanStart = reinterpret_cast<const uintptr_t*>(
@@ -330,6 +328,8 @@ void** VtableHook::FindTransportVtable(uintptr_t steamBase, size_t steamSize)
     {
         const MemRange& range = g_readableRanges[r];
         if (range.end <= steamBase || range.start >= steamBase + steamSize)
+            continue;
+        if (!CanReadMemory(reinterpret_cast<const void*>(range.start), range.end - range.start))
             continue;
 
         const uintptr_t* scanStart = reinterpret_cast<const uintptr_t*>(
@@ -464,7 +464,7 @@ bool VtableHook::InstallHooks(void** vtable, VtableInfo& info)
 
     // The vtable lives in .data.rel.ro -- need to make it writable
     void* slotBase = &vtable[5];
-    size_t span = reinterpret_cast<uintptr_t>(&vtable[8]) - reinterpret_cast<uintptr_t>(&vtable[5]) + 8;
+    size_t span = reinterpret_cast<uintptr_t>(&vtable[8]) - reinterpret_cast<uintptr_t>(&vtable[5]) + sizeof(void*);
 
     if (!MakeWritable(slotBase, span))
     {
@@ -489,7 +489,7 @@ void VtableHook::RemoveHooks(const VtableInfo& info)
     if (!info.vtable) return;
 
     void* slotBase = &info.vtable[5];
-    size_t span = reinterpret_cast<uintptr_t>(&info.vtable[8]) - reinterpret_cast<uintptr_t>(&info.vtable[5]) + 8;
+    size_t span = reinterpret_cast<uintptr_t>(&info.vtable[8]) - reinterpret_cast<uintptr_t>(&info.vtable[5]) + sizeof(void*);
 
     if (MakeWritable(slotBase, span))
     {
@@ -520,7 +520,27 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
 
     const uint8_t* p = reinterpret_cast<const uint8_t*>(fn);
 
-    // Pattern A (older builds): args passed via esp offsets
+#if defined(__x86_64__)
+    // x86-64 SysV ABI (verified against steamrt64/steamclient.so slot 24):
+    //   +0:  85 F6                test esi, esi       (appId == 0?)
+    //   +2:  41 54                push r12
+    //   +4:  55                   push rbp
+    //   +5:  48 89 FD             mov  rbp, rdi       (this)
+    //   +8:  53                   push rbx
+    //   +9:  89 F3                mov  ebx, esi       (appId)
+    //   +11: 0F 84 ?? ?? ?? ??    je   near           (resolve current appId)
+    if (p[0] == 0x85 && p[1] == 0xF6 &&
+        p[2] == 0x41 && p[3] == 0x54 &&
+        p[4] == 0x55 &&
+        p[5] == 0x48 && p[6] == 0x89 && p[7] == 0xFD &&
+        p[8] == 0x53 &&
+        p[9] == 0x89 && p[10] == 0xF3 &&
+        p[11] == 0x0F && p[12] == 0x84)
+        return true;
+
+    return false;
+#else
+    // Pattern A (older 32-bit builds): args passed via esp offsets
     //   +0:  55 57 56 53 E8 ?? ?? ?? ??  (push ebp/edi/esi/ebx + call PIC thunk)
     //   +9:  81 C3 ?? ?? ?? ??          (add ebx, imm32)
     //   +15: 83 EC 0C                   (sub esp, 0x0C)
@@ -532,7 +552,7 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
         p[22] == 0x8B && p[23] == 0x7C && p[24] == 0x24 && p[25] == 0x20)
         return true;
 
-    // Pattern B (May 2026+): esi/ebx pushed after PIC fixup, args via ebp
+    // Pattern B (May 2026+ 32-bit): esi/ebx pushed after PIC fixup, args via ebp
     //   +0:  55 89 E5 57 E8 ?? ?? ?? ??  (push ebp; mov ebp,esp; push edi; call PIC)
     //   +9:  81 C7/C3 ?? ?? ?? ??       (add edi/ebx, imm32)
     //   +15: 56 53                      (push esi; push ebx)
@@ -550,6 +570,7 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
         return true;
 
     return false;
+#endif
 }
 
 static size_t ResolveCloudEnabledSlot(void** vtable, uintptr_t steamBase, size_t steamSize)
@@ -601,6 +622,8 @@ void** VtableHook::FindRemoteStorageVtable(uintptr_t steamBase, size_t steamSize
     {
         const MemRange& range = g_readableRanges[r];
         if (range.end <= steamBase || range.start >= steamBase + steamSize)
+            continue;
+        if (!CanReadMemory(reinterpret_cast<const void*>(range.start), range.end - range.start))
             continue;
 
         const uintptr_t* scanStart = reinterpret_cast<const uintptr_t*>(
@@ -703,6 +726,8 @@ void** VtableHook::FindVtableByRTTIName(const char* mangledName,
     {
         if (range.end <= steamBase || range.start >= steamBase + steamSize)
             continue;
+        if (!CanReadMemory(reinterpret_cast<const void*>(range.start), range.end - range.start))
+            continue;
 
         const uintptr_t* scanStart = reinterpret_cast<const uintptr_t*>(
             (range.start + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1));
@@ -736,6 +761,8 @@ void* VtableHook::FindGlobalWithVtable(void* vtablePtr,
     for (const MemRange& range : g_writableRanges)
     {
         if (range.end <= steamBase || range.start >= steamBase + steamSize)
+            continue;
+        if (!CanReadMemory(reinterpret_cast<const void*>(range.start), range.end - range.start))
             continue;
 
         const uintptr_t* scanStart = reinterpret_cast<const uintptr_t*>(

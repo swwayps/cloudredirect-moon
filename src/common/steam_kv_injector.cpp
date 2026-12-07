@@ -10,12 +10,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include "safe_mem.h"
 #include <dlfcn.h>
 #include <link.h>
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
-#include <csetjmp>
-#include <csignal>
 #endif
 
 namespace SteamKvInjector {
@@ -369,27 +369,48 @@ bool InjectSaveFiles(uint32_t appId, const std::vector<SaveFileRule>& rules) {
     return injected > 0;
 }
 
-#else // !_WIN32 -- Linux 32-bit steamclient.so
+#else // !_WIN32 -- Linux steamclient.so (x86-64 and i386)
 
 // Linux steamclient.so -- runtime signature scanning only (no hardcoded fallback RVAs)
 
-// Offset from CSteamEngine* to CAppInfoCache instance.
-static constexpr uintptr_t APPINFOCACHE_OFFSET = 2952; // 0xB88
-
-// Inline BST node layout (read off CAppInfoCache at offset 96, stride 24):
-//   +0   uint32   left child index
-//   +4   uint32   right child index
-//   +16  uint32   appId  (key)
-//   +20  uint32*  appInfo pointer  (value)
-// Root index is at (manager + 76), -1 means empty tree.
+#if defined(__x86_64__)
+// Offset from CSteamEngine* to CAppInfoCache instance (verified against steamrt64/steamclient.so).
+static constexpr uintptr_t APPINFOCACHE_OFFSET = 0x13D8; // 5080
+static constexpr size_t    BST_OFF_ROOT_IDX    = 0x28;   // 40
+static constexpr size_t    BST_OFF_NODES       = 0x40;   // 64
+static constexpr size_t    BST_NODE_STRIDE     = 32;
+static constexpr size_t    BST_NODE_OFF_APPID  = 16;
+static constexpr size_t    BST_NODE_OFF_VALUE  = 24;     // +0x18
+#else
+// Offset from CSteamEngine* to CAppInfoCache instance (32-bit).
+static constexpr uintptr_t APPINFOCACHE_OFFSET = 2952;   // 0xB88
+static constexpr size_t    BST_OFF_ROOT_IDX    = 76;
+static constexpr size_t    BST_OFF_NODES       = 96;
+static constexpr size_t    BST_NODE_STRIDE     = 24;
+static constexpr size_t    BST_NODE_OFF_APPID  = 16;
+static constexpr size_t    BST_NODE_OFF_VALUE  = 20;
+#endif
 
 using ReadConfigU64Fn = uint64_t(*)(void* cache, uint32_t appId, uint32_t sectionId,
                                     const char* keyName, uint64_t defaultVal);
 using GetSectionFn   = void*(*)(void* appInfo, uint32_t sectionId);
 using KvFindKeyFn    = void*(*)(void* parent, const char* name, uint8_t bCreate, void* outArr);
+#if defined(__x86_64__)
+using KvSetUint64Fn  = void (*)(void* kv, uint64_t value);
+#else
 using KvSetUint64Fn  = void (*)(void* kv, uint32_t lo, uint32_t hi);
+#endif
 using KvSetInt32Fn   = void (*)(void* kv, int32_t value);
 using KvSetStringFn  = void (*)(void* kv, const char* value);
+
+static inline void CallKvSetUint64(KvSetUint64Fn fn, void* kv, uint64_t value) {
+#if defined(__x86_64__)
+    fn(kv, value);
+#else
+    fn(kv, static_cast<uint32_t>(value & 0xFFFFFFFFu),
+       static_cast<uint32_t>((value >> 32) & 0xFFFFFFFFu));
+#endif
+}
 
 struct Resolved {
     void**          globalEnginePtr  = nullptr;
@@ -407,48 +428,7 @@ static std::once_flag g_initOnce;
 
 static constexpr uint32_t kSectionUfs = 10;
 
-// Crash guard for calls into steamclient.so internals. The KV injector resolves
-// steamclient.so functions and struct offsets by signature scan; if a Steam
-// client update shifts them in a way the scanner can't catch, a call could
-// dereference a bad pointer and SIGSEGV on a Steam worker thread, taking the
-// whole client down. We catch SIGSEGV/SIGBUS for the duration of the call,
-// longjmp out, and permanently disable the KV injector for this session.
-//
-// IMPORTANT: this only guards QUOTA-METADATA calls (ReadAppQuota /
-// InjectAppQuota / InjectSaveFiles). It does NOT touch save data. When the
-// injector is disabled the caller simply falls back to a default quota; cloud
-// and local saves are unaffected.
 static std::atomic<bool> g_kvBroken{false};
-static sigjmp_buf g_kvJmpBuf;
-static volatile sig_atomic_t g_inKvCall = 0;
-
-static void KvCrashHandler(int sig) {
-    if (g_inKvCall) {
-        siglongjmp(g_kvJmpBuf, sig);
-    }
-    raise(sig);
-}
-
-class KvCrashGuard {
-public:
-    KvCrashGuard() {
-        struct sigaction sa = {};
-        sa.sa_handler = KvCrashHandler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_RESETHAND;
-        sigaction(SIGSEGV, &sa, &m_oldSegv);
-        sigaction(SIGBUS, &sa, &m_oldBus);
-        g_inKvCall = 1;
-    }
-    ~KvCrashGuard() {
-        g_inKvCall = 0;
-        sigaction(SIGSEGV, &m_oldSegv, nullptr);
-        sigaction(SIGBUS, &m_oldBus, nullptr);
-    }
-private:
-    struct sigaction m_oldSegv = {};
-    struct sigaction m_oldBus = {};
-};
 
 struct MemRegion { uintptr_t start; uintptr_t end; };
 
@@ -509,6 +489,7 @@ static uintptr_t ScanPattern(uintptr_t start, uintptr_t end,
 }
 
 static uintptr_t DecodeRelCall(uintptr_t addr) {
+    if (!SafeMem::CanRead(reinterpret_cast<const void*>(addr), 5)) return 0;
     const uint8_t* p = reinterpret_cast<const uint8_t*>(addr);
     if (p[0] != 0xE8) return 0;
     int32_t rel;
@@ -516,6 +497,51 @@ static uintptr_t DecodeRelCall(uintptr_t addr) {
     return addr + 5 + rel;
 }
 
+static uintptr_t DecodeRelJmp(uintptr_t addr) {
+    if (!SafeMem::CanRead(reinterpret_cast<const void*>(addr), 5)) return 0;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(addr);
+    if (p[0] != 0xE9) return 0;
+    int32_t rel;
+    memcpy(&rel, p + 1, 4);
+    return addr + 5 + rel;
+}
+
+#if defined(__x86_64__)
+// Search for:
+//   lea reg2, [rip+disp32]   (48/4C 8D <modrm:(b&0xC7)==0x05> <disp32>)  (7 bytes)
+//   mov reg, [reg2]          (48/49/4C/4D 8B <modrm:(b&0xC0)==0>)        (3 bytes)
+//   add reg, 0x13D8          (48/49 81 C0..C7 D8 13 00 00)               (7 bytes)
+// and return the RIP-relative target in [textEnd, soEnd) (g_pSteamEngine in .bss/.data).
+static uintptr_t FindGlobalEnginePtr(uintptr_t textStart, uintptr_t textEnd,
+                                     uintptr_t soBase, uintptr_t soEnd) {
+    const uint8_t* mem = reinterpret_cast<const uint8_t*>(textStart);
+    size_t len = textEnd - textStart;
+
+    for (size_t i = 10; i + 7 <= len; ++i) {
+        if ((mem[i] != 0x48 && mem[i] != 0x49) || mem[i + 1] != 0x81) continue;
+        if (mem[i + 2] < 0xC0 || mem[i + 2] > 0xC7) continue;
+        if (mem[i + 3] != 0xD8 || mem[i + 4] != 0x13 ||
+            mem[i + 5] != 0x00 || mem[i + 6] != 0x00) continue;
+
+        if ((mem[i - 3] != 0x48 && mem[i - 3] != 0x49 &&
+             mem[i - 3] != 0x4C && mem[i - 3] != 0x4D) ||
+            mem[i - 2] != 0x8B || (mem[i - 1] & 0xC0) != 0) continue;
+
+        if ((mem[i - 10] != 0x48 && mem[i - 10] != 0x4C) ||
+            mem[i - 9] != 0x8D || (mem[i - 8] & 0xC7) != 0x05) continue;
+
+        int32_t disp;
+        memcpy(&disp, &mem[i - 7], 4);
+        uintptr_t engineVar = (textStart + i - 3) + disp;
+        if (engineVar < textEnd || (soEnd != 0 && engineVar >= soEnd)) continue;
+
+        LOG("[KvInjector] SigScan: decoded engine-global var at 0x%lx (base+0x%lx)",
+            (unsigned long)engineVar, (unsigned long)(engineVar - soBase));
+        return engineVar;
+    }
+    return 0;
+}
+#else
 // Match "lea reg, [ebx + disp32]" (8D /r with mod=10, rm=011); returns dest reg.
 static bool IsLeaEbxDisp32(const uint8_t* p, uint8_t& outReg) {
     if (p[0] != 0x8D || (p[1] & 0xC7) != 0x83) return false;
@@ -528,7 +554,6 @@ static bool IsLeaEbxDisp32(const uint8_t* p, uint8_t& outReg) {
 // Returns the absolute address of the global (the dereferenced GOT entry).
 static uintptr_t FindGlobalEnginePtr(uintptr_t textStart, uintptr_t textEnd,
                                      uintptr_t soBase, uintptr_t soEnd) {
-    // Pattern: 81 Cx 88 0B 00 00 where x is C0-C7 (add eax..edi, 0xB88)
     const uint8_t* mem = reinterpret_cast<const uint8_t*>(textStart);
     size_t len = textEnd - textStart;
 
@@ -539,35 +564,26 @@ static uintptr_t FindGlobalEnginePtr(uintptr_t textStart, uintptr_t textEnd,
         if (mem[i + 2] != 0x88 || mem[i + 3] != 0x0B ||
             mem[i + 4] != 0x00 || mem[i + 5] != 0x00) continue;
 
-        // Found add reg, 0xB88. Back-trace: expect "mov reg, [reg2]" (2 bytes)
-        // and before that "lea reg2, [ebx + disp32]" (6 bytes: 8D /r xx xx xx xx).
-        // The lea loads the address of the global from GOT-relative addressing.
         uintptr_t addAddr = textStart + i;
 
-        // 2 bytes before: "mov reg, [reg2]" (8B /r, mod=00). Accept any base reg
-        // except esp(4)/ebp(5), whose modrm=00 encodings mean SIB/disp32 instead.
         if (mem[i - 2] != 0x8B) continue;
         uint8_t movModrm = mem[i - 1];
-        if ((movModrm >> 6) != 0) continue;          // require mod=00 ([reg])
+        if ((movModrm >> 6) != 0) continue;
         uint8_t movBase = movModrm & 7;
         if (movBase == 4 || movBase == 5) continue;
 
-        // 6 bytes before that: "lea reg2, [ebx + disp32]"; reg2 must feed the mov.
         uint8_t leaReg = 0;
         if (!IsLeaEbxDisp32(&mem[i - 8], leaReg)) continue;
         if (leaReg != movBase) continue;
 
-        // 32-bit PIC: ebx = _GLOBAL_OFFSET_TABLE_; the lea computes the .bss global's
-        // absolute address. Decode it.
         int32_t leaDisp;
-        memcpy(&leaDisp, &mem[i - 6], 4);            // disp32 of lea reg2,[ebx+disp]
+        memcpy(&leaDisp, &mem[i - 6], 4);
 
         LOG("[KvInjector] SigScan: found 'add reg, 0xB88' at 0x%lx (base+0x%lx), "
             "lea disp=0x%lx",
             (unsigned long)addAddr, (unsigned long)(addAddr - soBase),
             (unsigned long)(uint32_t)leaDisp);
 
-        // Resolve ebx (GOT base): scan back for "add ebx, imm32" (81 C3), ebx = addr + imm32.
         uintptr_t leaAddr = textStart + (i - 8);
         uintptr_t scanBack = (leaAddr > 0x1000) ? leaAddr - 0x1000 : textStart;
         const uint8_t* sb = reinterpret_cast<const uint8_t*>(scanBack);
@@ -578,7 +594,7 @@ static uintptr_t FindGlobalEnginePtr(uintptr_t textStart, uintptr_t textEnd,
                 int32_t imm;
                 memcpy(&imm, &sb[k + 2], 4);
                 uintptr_t addEbxAddr = scanBack + k;
-                gotBase = addEbxAddr + (uint32_t)imm;   // ebx after thunk
+                gotBase = addEbxAddr + (uint32_t)imm;
                 break;
             }
         }
@@ -589,8 +605,6 @@ static uintptr_t FindGlobalEnginePtr(uintptr_t textStart, uintptr_t textEnd,
 
         uintptr_t engineVar = gotBase + (uint32_t)leaDisp;
         if (engineVar <= soBase || (soEnd != 0 && engineVar >= soEnd)) {
-            // Decoded address outside the module's mapped range -- a false match;
-            // keep scanning rather than dereferencing garbage.
             LOG("[KvInjector] SigScan: engine-global 0x%lx out of module bounds "
                 "[0x%lx,0x%lx); skipping match",
                 (unsigned long)engineVar, (unsigned long)soBase, (unsigned long)soEnd);
@@ -602,6 +616,7 @@ static uintptr_t FindGlobalEnginePtr(uintptr_t textStart, uintptr_t textEnd,
     }
     return 0;
 }
+#endif
 
 static void* GetCachePtr() {
     if (!g_r.globalEnginePtr) return nullptr;
@@ -610,6 +625,96 @@ static void* GetCachePtr() {
     return reinterpret_cast<uint8_t*>(engine) + APPINFOCACHE_OFFSET;
 }
 
+#if defined(__x86_64__)
+// ReadConfigU64 (x86-64): push rbp; push rbx; mov rbx,r8; sub rsp,8;
+//   movsxd rax,[rdi+0x28]; cmp eax,-1; je +?; mov rdi,[rdi+0x40]; mov r9d,edx; mov rbp,rcx
+// Matches both ReadConfigString and ReadConfigU64; ReadConfigU64 is uniquely
+// distinguished by its 3-arg tail call setup (`mov rsi,rbx; xor edx,edx; pop rbx;
+// mov rdi,rax; pop rbp; jmp rel32`).
+static const uint8_t kSigReadConfigU64[] = {
+    0x55, 0x53, 0x4C, 0x89, 0xC3, 0x48, 0x83, 0xEC, 0x08,
+    0x48, 0x63, 0x47, 0x28, 0x83, 0xF8, 0xFF, 0x74, 0x00,
+    0x48, 0x8B, 0x7F, 0x40, 0x41, 0x89, 0xD1, 0x48, 0x89, 0xCD
+};
+static const uint8_t kMaskReadConfigU64[] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+static const uint8_t kTailReadConfigU64[] = {
+    0x48, 0x89, 0xDE, 0x31, 0xD2, 0x5B, 0x48, 0x89, 0xC7, 0x5D, 0xE9
+};
+
+// KvSetUint64 (x86-64): test rdi,rdi; je; push rbp; mov rbp,rsi; push rbx; mov rbx,rdi;
+//   sub rsp,8; call clear; movzx eax,[rbx+0x13]; mov [rbx],rbp; and eax,~0x1e; or eax,0x0e; mov [rbx+0x13],al
+static const uint8_t kSigKvSetUint64[] = {
+    0x48, 0x85, 0xFF, 0x74, 0x00, 0x55, 0x48, 0x89, 0xF5,
+    0x53, 0x48, 0x89, 0xFB, 0x48, 0x83, 0xEC, 0x08,
+    0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x0F, 0xB6, 0x43, 0x13, 0x48, 0x89, 0x2B,
+    0x83, 0xE0, 0xE1, 0x83, 0xC8, 0x0E, 0x88, 0x43, 0x13
+};
+static const uint8_t kMaskKvSetUint64[] = {
+    1, 1, 1, 1, 0, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
+// KvSetInt32 (x86-64): same shape as KvSetUint64 with 32-bit mov ebp,esi / mov [rbx],ebp and type=0x04
+static const uint8_t kSigKvSetInt32[] = {
+    0x48, 0x85, 0xFF, 0x74, 0x00, 0x55, 0x89, 0xF5,
+    0x53, 0x48, 0x89, 0xFB, 0x48, 0x83, 0xEC, 0x08,
+    0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x0F, 0xB6, 0x43, 0x13, 0x89, 0x2B,
+    0x83, 0xE0, 0xE1, 0x83, 0xC8, 0x04, 0x88, 0x43, 0x13
+};
+static const uint8_t kMaskKvSetInt32[] = {
+    1, 1, 1, 1, 0, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
+// KvSetString (x86-64): test rdi,rdi; je; push r12; push rbp; mov rbp,rsi; push rbx; mov rbx,rdi;
+//   call clear; test rbp,rbp; je; mov rdi,rbp; call strlen; mov rdi,rbx; lea r12d,[rax+1]
+static const uint8_t kSigKvSetString[] = {
+    0x48, 0x85, 0xFF, 0x74, 0x00, 0x41, 0x54, 0x55, 0x48, 0x89, 0xF5,
+    0x53, 0x48, 0x89, 0xFB, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x48, 0x85, 0xED, 0x74, 0x00, 0x48, 0x89, 0xEF,
+    0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xDF, 0x44, 0x8D, 0x60, 0x01
+};
+static const uint8_t kMaskKvSetString[] = {
+    1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 0, 0, 0, 0,
+    1, 1, 1, 1, 0, 1, 1, 1,
+    1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1
+};
+
+static constexpr size_t kReadConfigGetSectionCallMin = 0x58;
+static constexpr size_t kReadConfigGetSectionCallMax = 0x88;
+
+static uintptr_t FindReadConfigU64X64(uintptr_t textStart, uintptr_t textEnd) {
+    uintptr_t cursor = textStart;
+    while (cursor < textEnd) {
+        uintptr_t hit = ScanPattern(cursor, textEnd, kSigReadConfigU64, kMaskReadConfigU64,
+                                    sizeof(kSigReadConfigU64));
+        if (!hit) return 0;
+        if (hit + 0xB0 <= textEnd) {
+            const uint8_t* fn = reinterpret_cast<const uint8_t*>(hit);
+            for (size_t off = 0x70; off + sizeof(kTailReadConfigU64) <= 0xB0; ++off) {
+                if (memcmp(fn + off, kTailReadConfigU64, sizeof(kTailReadConfigU64)) == 0) {
+                    return hit;
+                }
+            }
+        }
+        cursor = hit + 1;
+    }
+    return 0;
+}
+#else
 // ReadConfigU64: push ebp; push edi; push esi; push ebx; call thunk;
 //   add ebx,<GOT>; sub esp,1Ch; mov eax,[esp+40h]; mov ebp,[esp+...]
 // Unique: "55 57 56 53 E8 ?? ?? ?? ?? 81 C3 ?? ?? ?? ?? 83 EC 1C 8B 44 24 40"
@@ -657,6 +762,7 @@ static const uint8_t kMaskKvSetInt32[] = {
 // We scan nearby (+/- 32 bytes) for the call to handle minor recompilation shifts.
 static constexpr size_t kReadConfigGetSectionCallMin = 0xA0;
 static constexpr size_t kReadConfigGetSectionCallMax = 0xD0;
+#endif
 
 // Extract a call target by scanning for E8 in [minOff, maxOff] within funcStart.
 static uintptr_t FindCallInRange(uintptr_t funcStart, size_t minOff, size_t maxOff,
@@ -689,9 +795,13 @@ bool Init() {
 
         bool usedSigs = false;
 
+#if defined(__x86_64__)
+        uintptr_t readCfg = FindReadConfigU64X64(ctx.textStart, ctx.textEnd);
+#else
         uintptr_t readCfg = ScanPattern(ctx.textStart, ctx.textEnd,
                                         kSigReadConfigU64, kMaskReadConfigU64,
                                         sizeof(kSigReadConfigU64));
+#endif
         if (readCfg) {
             LOG("[KvInjector] SigScan: ReadConfigU64 at 0x%lx (base+0x%lx)",
                 (unsigned long)readCfg, (unsigned long)(readCfg - base));
@@ -711,9 +821,37 @@ bool Init() {
             }
         }
 
+        uintptr_t kvFind = 0;
+#if defined(__x86_64__)
+        // In ReadConfigU64, immediately after `call GetSection`, `mov rsi, rbp; call KvFindKeyWrap`
+        // invokes a 2-arg thunk (`xor ecx,ecx; xor edx,edx; jmp KvFindKey`).
+        if (readCfg) {
+            const uint8_t* fn = reinterpret_cast<const uint8_t*>(readCfg);
+            for (size_t off = 0x70; off + 8 <= 0x98; ++off) {
+                if (fn[off] == 0x48 && fn[off + 1] == 0x89 && fn[off + 2] == 0xEE &&
+                    fn[off + 3] == 0xE8) {
+                    uintptr_t wrap = DecodeRelCall(readCfg + off + 3);
+                    if (wrap >= ctx.textStart && wrap + 9 <= ctx.textEnd) {
+                        const uint8_t* w = reinterpret_cast<const uint8_t*>(wrap);
+                        if (w[0] == 0x31 && w[1] == 0xC9 &&
+                            w[2] == 0x31 && w[3] == 0xD2 && w[4] == 0xE9) {
+                            uintptr_t target = DecodeRelJmp(wrap + 4);
+                            if (target >= ctx.textStart && target < ctx.textEnd) {
+                                kvFind = target;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (kvFind) {
+                LOG("[KvInjector] SigScan: KvFindKey at 0x%lx (base+0x%lx)",
+                    (unsigned long)kvFind, (unsigned long)(kvFind - base));
+            }
+        }
+#else
         // Match "push 0; push 0; push eax; push esi; call" (the 4-arg
         // FindKey call) to skip the earlier string-normalize call.
-        uintptr_t kvFind = 0;
         if (getSect) {
             const uint8_t kCallPrefix[] = { 0x6A, 0x00, 0x6A, 0x00, 0x50, 0x56, 0xE8 };
             const uint8_t* mem = reinterpret_cast<const uint8_t*>(getSect);
@@ -730,6 +868,7 @@ bool Init() {
                     (unsigned long)kvFind, (unsigned long)(kvFind - base));
             }
         }
+#endif
 
         uintptr_t kvSetU64 = ScanPattern(ctx.textStart, ctx.textEnd,
                                          kSigKvSetUint64, kMaskKvSetUint64,
@@ -754,10 +893,15 @@ bool Init() {
                 (unsigned long)globalEng, (unsigned long)(globalEng - base));
         }
 
+        uintptr_t kvSetStr = 0;
+#if defined(__x86_64__)
+        kvSetStr = ScanPattern(ctx.textStart, ctx.textEnd,
+                               kSigKvSetString, kMaskKvSetString,
+                               sizeof(kSigKvSetString));
+#else
         // KvSetString: scan backward from KvSetInt32 for the type=2 tail
         // (and eax,0xE1; or eax,2; mov [esi+0Bh],al), then walk back to the
         // push ebp/edi/esi/ebx prologue.
-        uintptr_t kvSetStr = 0;
         if (kvSetI32) {
             const uint8_t kTyp2[] = { 0x83, 0xE0, 0xE1, 0x83, 0xC8, 0x02, 0x88, 0x46, 0x0B };
             uintptr_t scanStart = (kvSetI32 > 0x400) ? kvSetI32 - 0x400 : ctx.textStart;
@@ -779,6 +923,7 @@ bool Init() {
                 }
             }
         }
+#endif
         if (kvSetStr) {
             LOG("[KvInjector] SigScan: KvSetString at 0x%lx (base+0x%lx)",
                 (unsigned long)kvSetStr, (unsigned long)(kvSetStr - base));
@@ -826,8 +971,8 @@ bool ReadAppQuota(uint32_t appId, uint64_t& outQuotaBytes, uint32_t& outMaxNumFi
         // update would otherwise SIGSEGV here and abort the client. On a fault
         // we disable the injector for the session and report "no quota", which
         // the caller handles by injecting a safe default. Saves are untouched.
-        KvCrashGuard guard;
-        int sig = sigsetjmp(g_kvJmpBuf, 1);
+        SafeMem::FaultGuard guard;
+        int sig = SAFEMEM_TRY_CALL();
         if (sig != 0) {
             g_kvBroken.store(true, std::memory_order_release);
             LOG("[KvInjector] ReadAppQuota app=%u: steamclient call faulted "
@@ -837,6 +982,7 @@ bool ReadAppQuota(uint32_t appId, uint64_t& outQuotaBytes, uint32_t& outMaxNumFi
         }
         quota = g_r.readConfigU64(cache, appId, kSectionUfs, "quota", 0);
         files = g_r.readConfigU64(cache, appId, kSectionUfs, "maxnumfiles", 0);
+        SafeMem::FaultGuard::Disarm();
     }
 
     if (!QuotaValueLooksValid(quota, files)) {
@@ -854,25 +1000,27 @@ bool ReadAppQuota(uint32_t appId, uint64_t& outQuotaBytes, uint32_t& outMaxNumFi
     return true;
 }
 
-// Inline BST walk: manager+76=rootIndex, manager+96=nodes (24-byte stride).
-// node+16=appId, node+20=appInfo. Returns null if appId not in cache.
+// Inline BST walk over CAppInfoCache's CUtlRBTree.
+// Returns null if appId is not in cache.
 static void* ResolveAppInfo(void* cache, uint32_t appId) {
-    if (!cache) return nullptr;
+    if (!cache || !SafeMem::CanRead(cache, BST_OFF_NODES + sizeof(void*))) return nullptr;
     uint8_t* cacheBytes = static_cast<uint8_t*>(cache);
-    int32_t  rootIdx = *reinterpret_cast<int32_t*>(cacheBytes + 76);
-    uint8_t* nodes   = *reinterpret_cast<uint8_t**>(cacheBytes + 96);
+    int32_t  rootIdx = *reinterpret_cast<int32_t*>(cacheBytes + BST_OFF_ROOT_IDX);
+    uint8_t* nodes   = *reinterpret_cast<uint8_t**>(cacheBytes + BST_OFF_NODES);
     if (rootIdx < 0 || !nodes) return nullptr;
 
     int32_t idx = rootIdx;
-    while (idx >= 0) {
-        uint8_t* node = nodes + static_cast<size_t>(idx) * 24;
-        uint32_t nodeAppId = *reinterpret_cast<uint32_t*>(node + 16);
+    int steps = 0;
+    while (idx >= 0 && ++steps <= 256) {
+        uint8_t* node = nodes + static_cast<size_t>(idx) * BST_NODE_STRIDE;
+        if (!SafeMem::CanRead(node, BST_NODE_STRIDE)) return nullptr;
+        uint32_t nodeAppId = *reinterpret_cast<uint32_t*>(node + BST_NODE_OFF_APPID);
         if (appId < nodeAppId) {
             idx = *reinterpret_cast<int32_t*>(node + 0);
         } else if (appId > nodeAppId) {
             idx = *reinterpret_cast<int32_t*>(node + 4);
         } else {
-            return *reinterpret_cast<void**>(node + 20);
+            return *reinterpret_cast<void**>(node + BST_NODE_OFF_VALUE);
         }
     }
     return nullptr;
@@ -893,8 +1041,8 @@ bool InjectAppQuota(uint32_t appId, uint64_t quotaBytes, uint32_t maxNumFiles) {
     // here otherwise and aborts the client. On a fault we disable the injector
     // for the session and report failure; the caller degrades to a default
     // quota. No save data is touched on this path.
-    KvCrashGuard guard;
-    int sig = sigsetjmp(g_kvJmpBuf, 1);
+    SafeMem::FaultGuard guard;
+    int sig = SAFEMEM_TRY_CALL();
     if (sig != 0) {
         g_kvBroken.store(true, std::memory_order_release);
         LOG("[KvInjector] InjectAppQuota app=%u: steamclient call faulted "
@@ -938,9 +1086,7 @@ bool InjectAppQuota(uint32_t appId, uint64_t quotaBytes, uint32_t maxNumFiles) {
     if (quotaNeedsWrite) {
         void* quotaKv = g_r.kvFindKey(ufs, "quota", 1, nullptr);
         if (quotaKv) {
-            uint32_t lo = static_cast<uint32_t>(quotaBytes & 0xFFFFFFFFu);
-            uint32_t hi = static_cast<uint32_t>((quotaBytes >> 32) & 0xFFFFFFFFu);
-            g_r.kvSetUint64(quotaKv, lo, hi);
+            CallKvSetUint64(g_r.kvSetUint64, quotaKv, quotaBytes);
             wroteQuota = true;
         }
     }
@@ -968,8 +1114,18 @@ bool InjectAppQuota(uint32_t appId, uint64_t quotaBytes, uint32_t maxNumFiles) {
 
 bool EnsureMaxNumFilesFloor(uint32_t appId, uint32_t floorFiles, uint64_t floorBytes) {
     if (!g_ready.load(std::memory_order_acquire)) return false;
+    if (g_kvBroken.load(std::memory_order_acquire)) return false;
     if (floorFiles == 0) return false;
     if (floorFiles > kMaxPlausibleMaxFiles) return false;
+
+    SafeMem::FaultGuard guard;
+    int sig = SAFEMEM_TRY_CALL();
+    if (sig != 0) {
+        g_kvBroken.store(true, std::memory_order_release);
+        LOG("[KvInjector] EnsureMaxNumFilesFloor app=%u: steamclient call faulted "
+            "(signal %d); disabling KV injector", appId, sig);
+        return false;
+    }
 
     void* cache = GetCachePtr();
     if (!cache) return false;
@@ -997,9 +1153,7 @@ bool EnsureMaxNumFilesFloor(uint32_t appId, uint32_t floorFiles, uint64_t floorB
     if (floorBytes > 0 && curQuota < floorBytes) {
         void* quotaKv = g_r.kvFindKey(ufs, "quota", 1, nullptr);
         if (quotaKv) {
-            uint32_t lo = static_cast<uint32_t>(floorBytes & 0xFFFFFFFFu);
-            uint32_t hi = static_cast<uint32_t>((floorBytes >> 32) & 0xFFFFFFFFu);
-            g_r.kvSetUint64(quotaKv, lo, hi);
+            CallKvSetUint64(g_r.kvSetUint64, quotaKv, floorBytes);
             wrote = true;
             LOG("[KvInjector] EnsureMaxNumFilesFloor app=%u: raised quota %llu -> %llu",
                 appId, (unsigned long long)curQuota, (unsigned long long)floorBytes);
@@ -1015,8 +1169,8 @@ bool InjectSaveFiles(uint32_t appId, const std::vector<SaveFileRule>& rules) {
 
     // Guard the steamclient.so accesses (see InjectAppQuota). On a fault we
     // disable the injector and bail; save data is never touched here.
-    KvCrashGuard guard;
-    int sig = sigsetjmp(g_kvJmpBuf, 1);
+    SafeMem::FaultGuard guard;
+    int sig = SAFEMEM_TRY_CALL();
     if (sig != 0) {
         g_kvBroken.store(true, std::memory_order_release);
         LOG("[KvInjector] InjectSaveFiles app=%u: steamclient call faulted "

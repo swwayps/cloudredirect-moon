@@ -69,6 +69,7 @@ set(COMMON_SOURCES
     src/common/batch_merge.cpp
     src/common/cloud_work_queue.cpp
     src/common/cloud_storage.cpp
+    src/common/provider_config.cpp
     src/common/local_storage.cpp
     src/common/local_metadata_store.cpp
     src/common/legacy_metadata_cleanup.cpp
@@ -174,17 +175,34 @@ if(WIN32)
         src/platform/win/cloud760_tool.cpp
     )
 else()
+    option(LINUX_32BIT "Build 32-bit i386 Linux artifacts instead of x86-64" OFF)
     target_include_directories(cloud_redirect PRIVATE src/platform/linux)
     target_link_libraries(cloud_redirect PRIVATE dl pthread)
-    # Steam on Linux is 32-bit; use LINUX_32BIT=ON when cross-compiling on 64-bit host
-    # Match Steam's pre-C++11 ABI
+    # Match Steam's pre-C++11 ABI and keep internal/static symbols hidden from Steam runtime.
     target_compile_definitions(cloud_redirect PRIVATE _GLIBCXX_USE_CXX11_ABI=0 _FILE_OFFSET_BITS=64)
+    target_compile_options(cloud_redirect PRIVATE -fvisibility=hidden)
+    set_target_properties(cloud_redirect PROPERTIES
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+    )
+    target_link_options(cloud_redirect PRIVATE
+        -Wl,--exclude-libs,ALL
+        "-Wl,--version-script=${CMAKE_SOURCE_DIR}/src/platform/linux/cloud_redirect.map"
+    )
     if(LINUX_32BIT)
         target_compile_options(cloud_redirect PRIVATE -m32)
         target_link_options(cloud_redirect PRIVATE -m32)
+        if(NOT DEFINED DEPS32_PREFIX)
+            set(DEPS32_PREFIX "${CMAKE_SOURCE_DIR}/deps/install32")
+        endif()
+        target_include_directories(cloud_redirect PRIVATE "${DEPS32_PREFIX}/include")
+        target_link_libraries(cloud_redirect PRIVATE
+            "${DEPS32_PREFIX}/lib/libcurl.a"
+            "${DEPS32_PREFIX}/lib/libssl.a"
+            "${DEPS32_PREFIX}/lib/libcrypto.a"
+        )
         target_link_libraries(cloud_redirect PRIVATE atomic)
         # Fix multilib include path for i686 libstdc++ headers on Fedora
-        # Try to detect GCC version for correct path
         execute_process(
             COMMAND ${CMAKE_CXX_COMPILER} -dumpversion
             OUTPUT_VARIABLE GCC_VERSION
@@ -194,21 +212,40 @@ else()
         target_include_directories(cloud_redirect SYSTEM BEFORE PRIVATE
             /usr/include/c++/${GCC_MAJOR}/i686-redhat-linux
         )
-    elseif(CMAKE_SIZEOF_VOID_P EQUAL 4)
-        # Cross-compiling 32-bit on 64-bit: find the multilib atomic
-        find_library(LIBATOMIC_32 NAMES atomic
-            PATHS /usr/lib/gcc/x86_64-redhat-linux/16/32
-                  /usr/lib/gcc/x86_64-redhat-linux/14/32
-                  /usr/lib/gcc/x86_64-linux-gnu/13/32
-                  /usr/lib/gcc/x86_64-linux-gnu/12/32
-                  /usr/lib/gcc/x86_64-linux-gnu/11/32
-                  /usr/lib/i386-linux-gnu
-                  /usr/lib32
-            NO_DEFAULT_PATH)
-        if(LIBATOMIC_32)
-            target_link_libraries(cloud_redirect PRIVATE ${LIBATOMIC_32})
+    else()
+        if(NOT DEFINED DEPS64_PREFIX)
+            if(EXISTS "/opt/cr-deps64/lib/libcurl.a")
+                set(DEPS64_PREFIX "/opt/cr-deps64")
+            elseif(EXISTS "${CMAKE_SOURCE_DIR}/deps/install64/lib/libcurl.a")
+                set(DEPS64_PREFIX "${CMAKE_SOURCE_DIR}/deps/install64")
+            endif()
+        endif()
+        if(DEFINED DEPS64_PREFIX AND EXISTS "${DEPS64_PREFIX}/lib/libcurl.a")
+            target_include_directories(cloud_redirect PRIVATE "${DEPS64_PREFIX}/include")
+            target_link_libraries(cloud_redirect PRIVATE
+                "${DEPS64_PREFIX}/lib/libcurl.a"
+                "${DEPS64_PREFIX}/lib/libssl.a"
+                "${DEPS64_PREFIX}/lib/libcrypto.a"
+            )
         else()
-            target_link_libraries(cloud_redirect PRIVATE atomic)
+            find_package(CURL REQUIRED)
+            target_link_libraries(cloud_redirect PRIVATE CURL::libcurl)
+        endif()
+        if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+            find_library(LIBATOMIC_32 NAMES atomic
+                PATHS /usr/lib/gcc/x86_64-redhat-linux/16/32
+                      /usr/lib/gcc/x86_64-redhat-linux/14/32
+                      /usr/lib/gcc/x86_64-linux-gnu/13/32
+                      /usr/lib/gcc/x86_64-linux-gnu/12/32
+                      /usr/lib/gcc/x86_64-linux-gnu/11/32
+                      /usr/lib/i386-linux-gnu
+                      /usr/lib32
+                NO_DEFAULT_PATH)
+            if(LIBATOMIC_32)
+                target_link_libraries(cloud_redirect PRIVATE ${LIBATOMIC_32})
+            else()
+                target_link_libraries(cloud_redirect PRIVATE atomic)
+            endif()
         endif()
     endif()
     # Strip in release
@@ -216,7 +253,7 @@ else()
         target_link_options(cloud_redirect PRIVATE -s)
     endif()
 
-    # CLI wrapper (32-bit loader for cloud_redirect.so)
+    # CLI wrapper (loader for cloud_redirect.so)
     add_executable(cloud_redirect_cli
         src/platform/linux/cli_main.cpp
     )
@@ -241,9 +278,12 @@ if(NOT WIN32)
     add_test(NAME cli_folder_provider_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/test/cli_folder_provider_test.sh
                      $<TARGET_FILE:cloud_redirect_cli>)
-    add_executable(provider_config_tests test/provider_config_tests.cpp)
-    target_include_directories(provider_config_tests PRIVATE src/common)
-    target_link_libraries(provider_config_tests PRIVATE cloud_redirect)
+    add_executable(provider_config_tests
+        test/provider_config_tests.cpp
+        src/common/provider_config.cpp
+        src/common/json.cpp
+    )
+    target_include_directories(provider_config_tests PRIVATE src/common src/platform/linux)
     target_compile_definitions(provider_config_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
     if(LINUX_32BIT)
         target_compile_options(provider_config_tests PRIVATE -m32)
@@ -497,6 +537,29 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
         target_link_libraries(stats_store_tests PRIVATE pthread dl)
     endif()
     add_test(NAME stats_store_tests COMMAND stats_store_tests)
+endif()
+
+# Individually-guarded tests, so a partial tests/ tree still builds.
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/pending_ops_journal_tests.cpp
+   AND NOT TARGET pending_ops_journal_tests)
+    add_executable(pending_ops_journal_tests
+        tests/pending_ops_journal_tests.cpp
+        src/common/pending_ops_journal.cpp
+        src/common/json.cpp
+    )
+    target_include_directories(pending_ops_journal_tests PRIVATE src/common)
+    # log.cpp needs this; the dormant block above sets it via add_compile_definitions,
+    # which does not reach targets defined out here.
+    target_compile_definitions(pending_ops_journal_tests PRIVATE
+        CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+    if(WIN32)
+        target_include_directories(pending_ops_journal_tests PRIVATE src/platform/win)
+        target_sources(pending_ops_journal_tests PRIVATE src/platform/win/log.cpp src/platform/win/platform_win.cpp)
+    else()
+        target_include_directories(pending_ops_journal_tests PRIVATE src/platform/linux)
+        target_sources(pending_ops_journal_tests PRIVATE src/platform/linux/log.cpp src/platform/linux/platform_linux.cpp)
+    endif()
+    add_test(NAME pending_ops_journal_tests COMMAND pending_ops_journal_tests)
 endif()
 
 # ── UI (Windows only) ───────────────────────────────────────────────────

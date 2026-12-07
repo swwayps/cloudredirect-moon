@@ -18,6 +18,7 @@
 #include "protobuf.h"
 #include "json.h"
 #include "log.h"
+#include "safe_mem.h"
 #include "xdg.h"
 #include "late_discovery_queue.h"
 
@@ -27,8 +28,6 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
-#include <setjmp.h>
-#include <signal.h>
 #include <thread>
 #include <vector>
 #include <unistd.h>
@@ -127,10 +126,10 @@ public:
     }
 };
 
-// CProtoBufMsg vtable layout on 32-bit GCC Linux (google::protobuf::MessageLite):
-//   slot[5]  (+20): Clear()
-//   slot[9]  (+36): ByteSizeLong() -> int
-//   slot[10] (+40): GetCachedSize() -> int
+// CProtoBufMsg vtable layout on GCC Linux (google::protobuf::MessageLite):
+//   slot[5]  (+20 on x86, +0x28 on x64): Clear()
+//   slot[9]  (+36 on x86, +0x48 on x64): ByteSizeLong() -> size_t
+//   slot[10] (+40 on x86, +0x50 on x64): GetCachedSize() -> int
 //
 // Standalone functions found by signature scan:
 //   SerializeToArray(msg, buffer) -> uint8_t* (end pointer)
@@ -142,84 +141,101 @@ using ParseFromArray_t   = int(*)(void* msg, const void* data, int len);
 static SerializeToArray_t g_serializeToArray = nullptr;
 static ParseFromArray_t   g_parseFromArray   = nullptr;
 
-static sigjmp_buf g_protoJmpBuf;
-static volatile sig_atomic_t g_inProtoCall = 0;
-
-static void ProtoCrashHandler(int sig) {
-    if (g_inProtoCall) {
-        siglongjmp(g_protoJmpBuf, sig);
-    }
-    raise(sig);
-}
-
-class ProtoCrashGuard {
-public:
-    ProtoCrashGuard() {
-        struct sigaction sa = {};
-        sa.sa_handler = ProtoCrashHandler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_RESETHAND;
-        sigaction(SIGSEGV, &sa, &m_oldSegv);
-        sigaction(SIGBUS, &sa, &m_oldBus);
-        g_inProtoCall = 1;
-    }
-
-    ~ProtoCrashGuard() {
-        g_inProtoCall = 0;
-        sigaction(SIGSEGV, &m_oldSegv, nullptr);
-        sigaction(SIGBUS, &m_oldBus, nullptr);
-    }
-
-private:
-    struct sigaction m_oldSegv = {};
-    struct sigaction m_oldBus = {};
+#if defined(__x86_64__)
+// x86-64 SysV ABI signatures verified against steamrt64/steamclient.so:
+//
+// SerializeToArray (unique hit):
+//   sub rsp, 0x18; mov rax, [rdi]; mov [rsp+8], rsi; mov [rsp], rdi; call [rax+0x50]
+static const uint8_t kSerializeSig[] = {
+    0x48, 0x83, 0xEC, 0x18,
+    0x48, 0x8B, 0x07,
+    0x48, 0x89, 0x74, 0x24, 0x08,
+    0x48, 0x89, 0x3C, 0x24,
+    0xFF, 0x50, 0x50
 };
 
-// Signature patterns for runtime resolution
+// ParseFromArray (unique hit):
+//   +0x00: push r13; push r12; push rbp; movsxd rbp, edx; test rbp, rbp; jns +0x1f
+//   +0x41: mov ecx, 1 (ParseFlags::kParse); pop rbp; pop r12; pop r13; jmp InternalParse
+static const uint8_t kParsePrologue[] = {
+    0x41, 0x55, 0x41, 0x54, 0x55,
+    0x48, 0x63, 0xEA, 0x48, 0x85, 0xED, 0x79, 0x1F
+};
+static const uint8_t kParseTail[] = {
+    0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x5D, 0x41, 0x5C, 0x41, 0x5D, 0xE9
+};
+static constexpr size_t kParseTailOffset = 0x41;
+#else
+// 32-bit i386 signatures:
 //
 // SerializeToArray (33 bytes total):
 //   55 89 e5 53 83 ec 10 8b 5d 08 8b 03 53 ff 50 28
-//   push ebp; mov ebp,esp; push ebx; sub esp,0x10; mov ebx,[ebp+8]; mov eax,[ebx]; push ebx; call [eax+0x28]
-//
-// ParseFromArray (first 9 bytes before PIC thunk call):
-//   55 89 e5 57 56 53 83 ec 0c
-//   push ebp; mov ebp,esp; push edi; push esi; push ebx; sub esp,0xC
-//   Then: e8 xx xx xx xx (call __x86.get_pc_thunk.bx)
-//   Then: 81 c3 xx xx xx xx (add ebx, offset)
-//   Then at +0x14: mov eax,[ebp+8]  => 8b 45 08
-//   Then at +0x17: mov edx,[ebp+10h] => 8b 55 10
-//   Then at +0x1a: mov esi,[ebp+0Ch] => 8b 75 0c
-//   Then at +0x1d: test edx,edx      => 85 d2
-//   Then at +0x1f: jns short          => 79 xx
-
 static const uint8_t kSerializeSig[] = {
     0x55, 0x89, 0xE5, 0x53, 0x83, 0xEC, 0x10,
     0x8B, 0x5D, 0x08, 0x8B, 0x03, 0x53, 0xFF, 0x50, 0x28
 };
 
-// ParseFromArray: match the prologue + arg loads after PIC fixup
-// We match: 55 89 e5 57 56 53 83 ec 0c (prologue)
-// Then skip the PIC thunk (e8 + 4 bytes + add ebx + 4 bytes = 11 bytes)
-// Then match: 8b 45 08 8b 55 10 8b 75 0c 85 d2 79
+// ParseFromArray: match the prologue + arg loads after PIC fixup (+0x14)
 static const uint8_t kParsePrologue[] = {
     0x55, 0x89, 0xE5, 0x57, 0x56, 0x53, 0x83, 0xEC, 0x0C
 };
-static const uint8_t kParseArgLoads[] = {
+static const uint8_t kParseTail[] = {
     0x8B, 0x45, 0x08, 0x8B, 0x55, 0x10, 0x8B, 0x75, 0x0C, 0x85, 0xD2, 0x79
 };
+static constexpr size_t kParseTailOffset = 0x14;
+#endif
 
-static void* ScanForPattern(void* base, size_t size, const uint8_t* pattern, size_t patLen) {
-    const uint8_t* p = (const uint8_t*)base;
-    const uint8_t* end = p + size - patLen;
-    for (; p <= end; ++p) {
-        if (memcmp(p, pattern, patLen) == 0) return (void*)p;
+static void* ScanForPatternSafe(void* base, size_t size,
+                                const uint8_t* pattern, size_t patLen,
+                                const uint8_t* tail = nullptr, size_t tailOff = 0, size_t tailLen = 0) {
+    const size_t minSpan = tail ? (tailOff + tailLen) : patLen;
+    if (!base || size < minSpan) return nullptr;
+
+    const uintptr_t startAddr = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t endAddr = startAddr + size;
+    const size_t step = 0x10000; // 64 KiB chunks validated via SafeMem::CanRead
+
+    for (uintptr_t chunk = startAddr; chunk < endAddr; chunk += step) {
+        size_t chunkLen = (endAddr - chunk > step) ? step : (endAddr - chunk);
+        size_t probeLen = chunkLen;
+        if (chunk + probeLen + minSpan <= endAddr)
+            probeLen += minSpan;
+        if (!SafeMem::CanRead(reinterpret_cast<const void*>(chunk), probeLen)) {
+            const size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+            for (uintptr_t pg = chunk; pg < chunk + chunkLen; pg += pageSize) {
+                size_t pgLen = (chunk + chunkLen - pg > pageSize) ? pageSize : (chunk + chunkLen - pg);
+                size_t pgProbe = (pg + pgLen + minSpan <= endAddr) ? (pgLen + minSpan) : pgLen;
+                if (pgProbe < minSpan || !SafeMem::CanRead(reinterpret_cast<const void*>(pg), pgProbe))
+                    continue;
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(pg);
+                const uint8_t* last = p + pgProbe - minSpan;
+                for (; p <= last; ++p) {
+                    if (memcmp(p, pattern, patLen) == 0 &&
+                        (!tail || memcmp(p + tailOff, tail, tailLen) == 0))
+                        return const_cast<uint8_t*>(p);
+                }
+            }
+            continue;
+        }
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(chunk);
+        const uint8_t* last = p + probeLen - minSpan;
+        while (p <= last) {
+            const uint8_t* hit = static_cast<const uint8_t*>(
+                memchr(p, pattern[0], static_cast<size_t>(last - p) + 1));
+            if (!hit) break;
+            if (memcmp(hit, pattern, patLen) == 0 &&
+                (!tail || memcmp(hit + tailOff, tail, tailLen) == 0))
+                return const_cast<uint8_t*>(hit);
+            p = hit + 1;
+        }
     }
     return nullptr;
 }
 
 bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclientSize) {
-    // Find SerializeToArray by its unique 16-byte signature
-    void* serialize = ScanForPattern(steamclientBase, steamclientSize, kSerializeSig, sizeof(kSerializeSig));
+    void* serialize = ScanForPatternSafe(steamclientBase, steamclientSize,
+                                         kSerializeSig, sizeof(kSerializeSig));
     if (serialize) {
         g_serializeToArray = (SerializeToArray_t)serialize;
         LOG("[Hook] Found SerializeToArray at %p", serialize);
@@ -227,23 +243,9 @@ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclien
         LOG("[Hook] ERROR: SerializeToArray not found by signature");
     }
 
-    // Find ParseFromArray by prologue + arg loads at offset +0x14
-    if (steamclientSize < 0x30) {
-        LOG("[Hook] ERROR: steamclient too small (%zu bytes) for signature scan", steamclientSize);
-        return false;
-    }
-    const uint8_t* p = (const uint8_t*)steamclientBase;
-    const uint8_t* end = p + steamclientSize - 0x30;
-    void* parseFound = nullptr;
-    for (; p <= end; ++p) {
-        if (memcmp(p, kParsePrologue, sizeof(kParsePrologue)) != 0) continue;
-        // Check arg loads at offset +0x14 (after PIC thunk: e8 + 4 + add ebx + 4 = 11 bytes after prologue)
-        // Prologue is 9 bytes, PIC fixup is 11 bytes => offset 20 = 0x14
-        if (memcmp(p + 0x14, kParseArgLoads, sizeof(kParseArgLoads)) == 0) {
-            parseFound = (void*)p;
-            break;
-        }
-    }
+    void* parseFound = ScanForPatternSafe(steamclientBase, steamclientSize,
+                                          kParsePrologue, sizeof(kParsePrologue),
+                                          kParseTail, kParseTailOffset, sizeof(kParseTail));
     if (parseFound) {
         g_parseFromArray = (ParseFromArray_t)parseFound;
         LOG("[Hook] Found ParseFromArray at %p", parseFound);
@@ -256,36 +258,48 @@ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclien
 
 static std::vector<uint8_t> SerializeMessage(void* msg) {
     if (!msg || !g_serializeToArray) return {};
+    if (!SafeMem::CanRead(msg, sizeof(void*))) return {};
 
-    // vtable[9] = ByteSizeLong (offset +36 on 32-bit)
-    uint32_t* vtable = *(uint32_t**)msg;
-    if (!vtable || !vtable[9]) return {};
+    // vtable[9] = ByteSizeLong (+36 on 32-bit, +0x48 on 64-bit)
+    void** vtable = *reinterpret_cast<void***>(msg);
+    if (!vtable || !SafeMem::CanRead(vtable, 10 * sizeof(void*)) || !vtable[9]) return {};
+#if defined(__i386__)
     using ByteSizeFn = int(__attribute__((cdecl)) *)(void*);
-    ProtoCrashGuard guard;
-    int sig = sigsetjmp(g_protoJmpBuf, 1);
+#else
+    using ByteSizeFn = size_t(*)(void*);
+#endif
+    SafeMem::FaultGuard guard;
+    int sig = SAFEMEM_TRY_CALL();
     if (sig != 0) {
         LOG("[Hook] SerializeToArray helper crashed with signal %d", sig);
         return {};
     }
 
-    int size = ((ByteSizeFn)vtable[9])(msg);
-    if (size <= 0 || size > 64 * 1024 * 1024) return {};
+    auto rawSize = reinterpret_cast<ByteSizeFn>(vtable[9])(msg);
+    if (rawSize <= 0 || rawSize > 64 * 1024 * 1024) {
+        SafeMem::FaultGuard::Disarm();
+        return {};
+    }
 
-    std::vector<uint8_t> buf(size);
+    std::vector<uint8_t> buf(static_cast<size_t>(rawSize));
     g_serializeToArray(msg, buf.data());
+    SafeMem::FaultGuard::Disarm();
     return buf;
 }
 
 static bool ParseIntoMessage(void* msg, const uint8_t* data, size_t len) {
     if (!msg || !g_parseFromArray || !data || len == 0) return false;
     if (len > (size_t)INT_MAX) return false;
-    ProtoCrashGuard guard;
-    int sig = sigsetjmp(g_protoJmpBuf, 1);
+    if (!SafeMem::CanRead(msg, sizeof(void*))) return false;
+    SafeMem::FaultGuard guard;
+    int sig = SAFEMEM_TRY_CALL();
     if (sig != 0) {
         LOG("[Hook] ParseFromArray helper crashed with signal %d while parsing %zu bytes", sig, len);
         return false;
     }
-    return g_parseFromArray(msg, data, (int)len) != 0;
+    bool ok = g_parseFromArray(msg, data, (int)len) != 0;
+    SafeMem::FaultGuard::Disarm();
+    return ok;
 }
 
 // Serialize a protobuf body object into a thread-local buffer for the
@@ -389,28 +403,34 @@ static void EnsureInitialized() {
             if (!providerName.empty() && providerName != "local") {
                 provider = CreateCloudProvider(providerName);
                 if (provider) {
-                    // Resolve the credential path the same way the CLI does:
-                    // config.json token_paths[provider] -> legacy token_path ->
-                    // convention filename (r2_credentials.json etc). Previously
-                    // this hardcoded "tokens_<provider>.json", which silently
-                    // failed for R2 (r2_credentials.json) and left the app in
-                    // local-only mode with no cloud sync.
-                    std::string tokenPath = ResolveProviderTokenPath(
-                        cloudRedirectRoot, configStr, providerName);
-                    LOG("[Linux] Cloud provider '%s': resolving credentials at %s",
-                        providerName.c_str(), tokenPath.c_str());
-                    if (provider->Init(tokenPath)) {
-                        LOG("[Linux] Cloud provider '%s' initialized (tokens: %s)",
-                            provider->Name(), tokenPath.c_str());
+                    std::string initPath;
+                    if (providerName == "folder") {
+                        initPath = cfg["sync_path"].str();
+                        if (initPath.empty()) {
+                            initPath = ResolveProviderTokenPath(
+                                cloudRedirectRoot, configStr, providerName);
+                        }
+                        LOG("[Linux] Cloud provider 'folder': destination %s",
+                            initPath.empty() ? "(unset)" : initPath.c_str());
+                    } else {
+                        initPath = ResolveProviderTokenPath(
+                            cloudRedirectRoot, configStr, providerName);
+                        LOG("[Linux] Cloud provider '%s': resolving credentials at %s",
+                            providerName.c_str(), initPath.c_str());
+                    }
+
+                    if (!initPath.empty() && provider->Init(initPath)) {
+                        LOG("[Linux] Cloud provider '%s' initialized (path: %s)",
+                            provider->Name(), initPath.c_str());
                         if (!provider->IsAuthenticated()) {
                             LOG("[Linux] WARNING: %s configured but not authenticated -- local-only until signed in",
                                 provider->Name());
                             provider.reset();
                         }
                     } else {
-                        LOG("[Linux] WARNING: Cloud provider '%s' init FAILED (credentials path: %s) -- "
-                            "falling back to local-only. Check the file exists and is readable.",
-                            providerName.c_str(), tokenPath.c_str());
+                        LOG("[Linux] WARNING: Cloud provider '%s' init FAILED (path: '%s') -- "
+                            "falling back to local-only. Check the path exists and is readable.",
+                            providerName.c_str(), initPath.c_str());
                         provider.reset();
                     }
                 } else {

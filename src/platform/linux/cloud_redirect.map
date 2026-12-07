@@ -1,0 +1,8 @@
+{
+    global:
+        CloudRedirect_CliMain;
+        CR_GetVersion;
+        slsteam_local_stats_epoch_v1;
+    local:
+        *;
+};

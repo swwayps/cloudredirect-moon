@@ -20,10 +20,10 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include "xdg.h"
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <setjmp.h>
 #include <ucontext.h>
 #include <execinfo.h>
 #include <cstring>
@@ -129,7 +129,20 @@ static void Notify(const char* msg, bool critical = false)
 
     pid_t pid = fork();
     if (pid == 0) {
-        // Child: exec notify-send and exit
+        const char* srtBus = getenv("SRT_LAUNCHER_SERVICE_ALONGSIDE_STEAM");
+        if (srtBus && srtBus[0] && access("/usr/bin/steam-runtime-launch-client", X_OK) == 0) {
+            std::string busArg = std::string("--bus-name=") + srtBus;
+            if (critical) {
+                execl("/usr/bin/steam-runtime-launch-client", "steam-runtime-launch-client",
+                      busArg.c_str(), "--unset-env=LD_AUDIT", "--unset-env=LD_PRELOAD", "--",
+                      "notify-send", "-u", "critical", "CloudRedirect", msg, nullptr);
+            } else {
+                execl("/usr/bin/steam-runtime-launch-client", "steam-runtime-launch-client",
+                      busArg.c_str(), "--unset-env=LD_AUDIT", "--unset-env=LD_PRELOAD", "--",
+                      "notify-send", "-t", "5000", "-u", "normal", "CloudRedirect", msg, nullptr);
+            }
+        }
+        // Fallback outside pressure-vessel: exec notify-send directly
         if (critical)
             execlp("notify-send", "notify-send", "-u", "critical", "CloudRedirect", msg, nullptr);
         else
@@ -139,18 +152,27 @@ static void Notify(const char* msg, bool critical = false)
     // Parent: don't wait -- reap asynchronously via SIGCHLD (default ignore)
 }
 
-static std::string GetProcessName()
+static bool IsSteamClientBinary()
 {
-    char buf[256] = {};
-    FILE* f = fopen("/proc/self/comm", "r");
-    if (f) {
-        if (fgets(buf, sizeof(buf), f)) {
-            size_t len = strlen(buf);
-            if (len > 0 && buf[len-1] == '\n') buf[len-1] = '\0';
-        }
-        fclose(f);
+    char exePath[PATH_MAX] = {};
+    ssize_t len = readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+    if (len <= 0)
+        return false;
+    exePath[len] = '\0';
+
+    const char* slash = strrchr(exePath, '/');
+    const char* base = slash ? slash + 1 : exePath;
+    if (strcmp(base, "steam") != 0)
+        return false;
+
+    // Under steamrt64, the outer host `steamrt64/steam` spawns pressure-vessel
+    // and never maps steamclient.so. Do not activate or strip LD_PRELOAD there
+    // so the inner `steamrt64/steam` (container=pressure-vessel) receives it.
+    if (strstr(exePath, "/steamrt64/") != nullptr) {
+        const char* container = getenv("container");
+        return container != nullptr && strcmp(container, "pressure-vessel") == 0;
     }
-    return buf;
+    return true;
 }
 
 static void CleanLdPreload()
@@ -290,17 +312,6 @@ static void DoInit()
 }
 
 
-
-static sigjmp_buf g_crashJmpBuf;
-static volatile sig_atomic_t g_inScan = 0;
-
-static void ScanCrashHandler(int sig)
-{
-    if (g_inScan)
-        siglongjmp(g_crashJmpBuf, 1);
-    // Not our crash -- SA_RESETHAND already restored default, just re-raise
-    raise(sig);
-}
 
 // ── Post-init crash handler: dumps backtrace to log ─────────────────────
 static volatile sig_atomic_t g_inCrashHandler = 0;
@@ -493,6 +504,36 @@ static void ManualBacktrace(void* ctx)
             if (w >= lo && w < hi) { WriteFrame(w); ++printed; }
         }
     }
+#elif defined(__x86_64__)
+    ucontext_t* uc = static_cast<ucontext_t*>(ctx);
+    uintptr_t ip  = (uintptr_t)uc->uc_mcontext.gregs[16]; // REG_RIP
+    uintptr_t rbp = (uintptr_t)uc->uc_mcontext.gregs[10]; // REG_RBP
+    uintptr_t rsp = (uintptr_t)uc->uc_mcontext.gregs[15]; // REG_RSP
+    WriteFrame(ip);
+
+    const char* h1 = "[CR]  -- rbp chain --\n";
+    if (g_debugFd >= 0) write(g_debugFd, h1, strlen(h1));
+    uintptr_t prev = 0, bp = rbp;
+    for (int depth = 0; depth < 32; ++depth) {
+        if (bp < 0x1000 || (bp & 7) || bp <= prev) break;
+        uintptr_t* fp = (uintptr_t*)bp;
+        uintptr_t ret = fp[1];
+        if (ret < 0x1000) break;
+        WriteFrame(ret);
+        prev = bp; bp = fp[0];
+    }
+
+    uintptr_t lo, hi;
+    if (SteamclientExecRange(lo, hi)) {
+        const char* h2 = "[CR]  -- stack scan (steamclient .text return addrs) --\n";
+        if (g_debugFd >= 0) write(g_debugFd, h2, strlen(h2));
+        uintptr_t scanEnd = rsp + 0x4000;
+        int printed = 0;
+        for (uintptr_t s = rsp & ~uintptr_t(7); s < scanEnd && printed < 48; s += 8) {
+            uintptr_t w = *(uintptr_t*)s;
+            if (w >= lo && w < hi) { WriteFrame(w); ++printed; }
+        }
+    }
 #else
     (void)ctx;
 #endif
@@ -591,27 +632,11 @@ static void* DeferredInitThread(void*)
     }
     DebugLog("[CR] DeferredInit: starting\n");
 
-    // Install crash guard so a bad memory read aborts correctly
-    struct sigaction sa = {}, old_segv = {}, old_bus = {};
-    sa.sa_handler = ScanCrashHandler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND;  // Reset to default on signal (async-signal-safe)
-    sigaction(SIGSEGV, &sa, &old_segv);
-    sigaction(SIGBUS, &sa, &old_bus);
-
-    g_inScan = 1;
-    if (sigsetjmp(g_crashJmpBuf, 1) == 0) {
-        DoInit();
-    } else {
-        DebugLog("[CR] DeferredInit: CRASHED during init, aborting safely\n");
-        Log::Error("Caught signal during init - incompatible steamclient? Hooks NOT installed.");
-        Notify("Crashed during init - hooks disabled", true);
-    }
-    g_inScan = 0;
-
-    // Restore original handlers and install crash dump handler if init succeeded
-    sigaction(SIGSEGV, &old_segv, nullptr);
-    sigaction(SIGBUS, &old_bus, nullptr);
+    // Memory scanning during DoInit uses SafeMem::CanRead (kernel-validated
+    // write to /dev/null) rather than a process-wide sigsetjmp/siglongjmp
+    // handler, which can trigger glibc __longjmp_chk aborts if another thread
+    // faults concurrently.
+    DoInit();
 
     if (g_initialized.load(std::memory_order_acquire)) {
         InstallCrashDumpHandler();
@@ -625,8 +650,7 @@ static void* DeferredInitThread(void*)
 __attribute__((constructor))
 static void OnLoad()
 {
-    std::string proc = GetProcessName();
-    if (proc != "steam" && !SteamclientMapped())
+    if (!IsSteamClientBinary() && !SteamclientMapped())
         return;
 
     // Clean ourselves from LD_PRELOAD so child processes don't inherit us
