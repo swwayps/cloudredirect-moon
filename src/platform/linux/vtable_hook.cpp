@@ -245,8 +245,11 @@ static const uintptr_t* FindPointerValue(uintptr_t primary, uintptr_t fallback,
             if (!CanReadMemory(reinterpret_cast<const void*>(range.start), range.end - range.start))
                 continue;
 
+            if (range.end <= primary)
+                continue;
+            const uintptr_t effectiveStart = (range.start < primary) ? primary : range.start;
             const uintptr_t* scanStart = reinterpret_cast<const uintptr_t*>(
-                (range.start + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1));
+                (effectiveStart + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1));
             const uintptr_t* scanEnd = reinterpret_cast<const uintptr_t*>(
                 range.end & ~(sizeof(uintptr_t) - 1));
 
@@ -515,7 +518,7 @@ static bool IsWithinSteamclient(uintptr_t ptr, uintptr_t steamBase, size_t steam
 static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr_t steamBase, size_t steamSize)
 {
     uintptr_t fn = reinterpret_cast<uintptr_t>(vtable[slotIndex]);
-    if (!IsWithinSteamclient(fn, steamBase, steamSize) || !CanReadMemory(reinterpret_cast<void*>(fn), 30))
+    if (!IsWithinSteamclient(fn, steamBase, steamSize) || !CanReadMemory(reinterpret_cast<void*>(fn), 40))
         return false;
 
     const uint8_t* p = reinterpret_cast<const uint8_t*>(fn);
@@ -536,6 +539,23 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
         p[8] == 0x53 &&
         p[9] == 0x89 && p[10] == 0xF3 &&
         p[11] == 0x0F && p[12] == 0x84)
+        return true;
+
+    // Coexistence with an inline detour already installed at function entry
+    // (e.g. SLSsteam's 14-byte FF 25 detour on IsCloudEnabledForApp):
+    // match the untouched CUserRemoteStorage RB-tree lookup starting at +0x11:
+    //   +17: 48 63 85 00 03 00 00  movsxd rax, dword ptr [rbp+0x300]
+    //   +24: 83 F8 FF              cmp eax, -1
+    //   +27: 74 ??                 je  short
+    //   +29: 48 8B B5 18 03 00 00  mov rsi, qword ptr [rbp+0x318]
+    const bool hasInlineDetour = (p[0] == 0xFF && p[1] == 0x25) || p[0] == 0xE9;
+    if (hasInlineDetour &&
+        p[17] == 0x48 && p[18] == 0x63 && p[19] == 0x85 &&
+        p[20] == 0x00 && p[21] == 0x03 && p[22] == 0x00 && p[23] == 0x00 &&
+        p[24] == 0x83 && p[25] == 0xF8 && p[26] == 0xFF &&
+        p[27] == 0x74 &&
+        p[29] == 0x48 && p[30] == 0x8B && p[31] == 0xB5 &&
+        p[32] == 0x18 && p[33] == 0x03 && p[34] == 0x00 && p[35] == 0x00)
         return true;
 
     return false;

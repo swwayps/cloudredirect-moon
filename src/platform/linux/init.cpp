@@ -674,21 +674,24 @@ static void OnLoad()
 __attribute__((destructor))
 static void OnUnload()
 {
+    // Non-target processes (shell wrappers, child helpers, CLI invocations)
+    // never activated OnLoad; do not touch logs or tear down uninitialised state.
+    if (!g_hookAttempted.load(std::memory_order_acquire))
+        return;
+
     DebugLog("[CR] OnUnload: shutting down\n");
 
-    if (g_hookAttempted.load(std::memory_order_acquire)) {
-        // Tell the init thread's wait loops to give up before joining it: the
-        // attach poll alone runs up to 120s, so an unsignalled join would keep
-        // this process alive for the rest of that window. The join itself is
-        // kept so we never unmap code the thread is still executing.
-        LinuxInitStop::ProcessStop().Request();
-        // A joinable pthread must be joined even after its entry point reports
-        // completion. Otherwise the library can unload during the worker's
-        // return epilogue, leaving its instruction pointer in unmapped code.
-        if (g_initThreadCreated.exchange(false, std::memory_order_acq_rel)) {
-            DebugLog("[CR] OnUnload: waiting for init thread\n");
-            pthread_join(g_initThread, nullptr);
-        }
+    // Tell the init thread's wait loops to give up before joining it: the
+    // attach poll alone runs up to 120s, so an unsignalled join would keep
+    // this process alive for the rest of that window. The join itself is
+    // kept so we never unmap code the thread is still executing.
+    LinuxInitStop::ProcessStop().Request();
+    // A joinable pthread must be joined even after its entry point reports
+    // completion. Otherwise the library can unload during the worker's
+    // return epilogue, leaving its instruction pointer in unmapped code.
+    if (g_initThreadCreated.exchange(false, std::memory_order_acq_rel)) {
+        DebugLog("[CR] OnUnload: waiting for init thread\n");
+        pthread_join(g_initThread, nullptr);
     }
 
     // No-op (sync-icon state writer was never wired up); kept for contract.
