@@ -72,7 +72,8 @@ private:
     std::string GetAccountFolder(uint32_t accountId);
     std::string GetAppFolder(uint32_t accountId, uint32_t appId);
     LookupStatus ResolveSubfolders(const std::string& parentId, const std::string& relDir,
-                                   std::string* outId, bool create);
+                                   std::string* outId, bool create,
+                                   bool* outCreatedLeaf = nullptr);
 
     // File operations
     struct DriveFileInfo {
@@ -99,7 +100,8 @@ private:
     bool ListRecursive(const std::string& folderId, const std::string& prefix,
                        std::vector<RemoteFile>& out,
                        bool* outComplete = nullptr, int depth = 0);
-    std::optional<std::vector<uint8_t>> DownloadFileById(const std::string& fileId);
+    std::optional<std::vector<uint8_t>> DownloadFileById(const std::string& fileId,
+                                                         int* outHttpStatus = nullptr);
     LookupStatus FindFileInFolderStatus(const std::string& name, const std::string& folderId,
                                         std::string* outId = nullptr);
     DuplicateFileIdsResult FindDuplicateFileIdsInFolder(const std::string& name,
@@ -120,6 +122,6 @@ private:
     bool DeleteById(const std::string& fileId);
     LookupStatus ResolvePath(uint32_t accountId, uint32_t appId, const std::string& filename,
                              std::string& outParentId, std::string& outLeafName,
-                             bool create);
+                             bool create, bool* outCreatedLeaf = nullptr);
     bool DoDriveDelete(uint32_t accountId, uint32_t appId, const std::string& filename);
 };

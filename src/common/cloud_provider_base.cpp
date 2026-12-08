@@ -229,6 +229,33 @@ static int64_t ProviderSteadyNowMs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Parse Google Drive's quota window_start_time (unix seconds) when present in
+// HTTP 403 rateLimitExceeded metadata to compute how long until the 60s window resets.
+static int64_t ParseQuotaWindowResetMs(const std::string& body, int streak) {
+    static constexpr const char* kKey = "\"window_start_time\"";
+    size_t pos = body.find(kKey);
+    if (pos != std::string::npos) {
+        pos = body.find(':', pos + 19);
+        if (pos != std::string::npos) {
+            while (pos < body.size() && (body[pos] == ':' || body[pos] == ' ' || body[pos] == '"'))
+                ++pos;
+            int64_t startSec = 0;
+            while (pos < body.size() && body[pos] >= '0' && body[pos] <= '9') {
+                startSec = startSec * 10 + (body[pos] - '0');
+                ++pos;
+            }
+            int64_t nowSec = (int64_t)time(nullptr);
+            if (startSec > 0 && nowSec >= startSec - 5 && nowSec < startSec + 120) {
+                int64_t resetSec = (startSec + 61) - nowSec;
+                if (resetSec < 2) resetSec = 2;
+                if (resetSec > 62) resetSec = 62;
+                return resetSec * 1000;
+            }
+        }
+    }
+    return (std::min)(static_cast<int64_t>(60000), static_cast<int64_t>(15000) * streak);
+}
+
 bool CloudProviderBase::IsRateLimitCoolingDown() const {
     return ProviderSteadyNowMs() < m_rateLimitUntilMs.load(std::memory_order_acquire);
 }
@@ -240,36 +267,42 @@ HttpResp CloudProviderBase::ApiGet(const std::string& path) {
 HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& path,
                                         const std::string& body,
                                         const std::string& contentType) {
-    // Shared cooldown: once any thread hits HTTP 429 / 403 rateLimitExceeded,
-    // fail fast across all threads so the per-minute API quota can refill
-    // instead of being kept permanently saturated by concurrent retries.
-    if (IsRateLimitCoolingDown()) {
-        HttpResp cooled;
-        cooled.status = 429;
-        cooled.body = "rate limit cooldown";
-        return cooled;
-    }
+    // Shared cooldown gate: if the quota window resets soon (<= 20s), pause
+    // cleanly until the reset so active uploads/downloads succeed; if longer,
+    // fail fast so Steam is not stalled and zero extra quota is wasted.
+    static constexpr int64_t kMaxWaitForResetMs = 20000;
+    auto sleepUntilGate = [this](int64_t untilMs) -> bool {
+        while (m_initialized) {
+            int64_t rem = untilMs - ProviderSteadyNowMs();
+            if (rem <= 0) return true;
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(rem < 200 ? rem : 200));
+        }
+        return false;
+    };
 
-    // Exponential backoff with jitter for transient timeouts (HTTP 0).
-    static constexpr int kMaxAttempts = 5;
-    static thread_local std::mt19937 rng{std::random_device{}()};
-
-    HttpResp lastResp;
-    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-        if (attempt > 0) {
-            if (IsRateLimitCoolingDown()) {
+    {
+        int64_t until = m_rateLimitUntilMs.load(std::memory_order_acquire);
+        int64_t rem = until - ProviderSteadyNowMs();
+        if (rem > 0) {
+            if (rem > kMaxWaitForResetMs || !sleepUntilGate(until)) {
                 HttpResp cooled;
                 cooled.status = 429;
                 cooled.body = "rate limit cooldown";
                 return cooled;
             }
-            int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            int delayMs = baseMs + jitter;
-            LOG("%s Backoff %s %s: attempt %d, waiting %dms",
-                LogTag(), method, path.c_str(), attempt + 1, delayMs);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
         }
+    }
+
+    // Exponential backoff with jitter for transient timeouts (HTTP 0);
+    // single coordinated post-window retry when a rate-limit resets within <= 25s.
+    static constexpr int kMaxAttempts = 5;
+    static constexpr int64_t kMaxRetryWaitMs = 25000;
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    bool didRateLimitRetry = false;
+
+    HttpResp lastResp;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         auto token = GetAccessToken();
         if (token.empty()) {
             LOG("%s ApiRequest: no access token for %s %s", LogTag(), method, path.c_str());
@@ -295,19 +328,33 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
             int streak = m_consecutiveRateLimits.fetch_add(1, std::memory_order_relaxed) + 1;
-            int64_t cooldownMs = (std::min)(static_cast<int64_t>(60000),
-                                            static_cast<int64_t>(15000) * streak);
-            int64_t until = ProviderSteadyNowMs() + cooldownMs;
+            int64_t waitMs = ParseQuotaWindowResetMs(lastResp.body, streak);
+            int64_t until = ProviderSteadyNowMs() + waitMs;
             int64_t prev = m_rateLimitUntilMs.load(std::memory_order_relaxed);
             while (prev < until &&
                    !m_rateLimitUntilMs.compare_exchange_weak(
                        prev, until, std::memory_order_release, std::memory_order_relaxed)) {}
+            if (!didRateLimitRetry && waitMs <= kMaxRetryWaitMs) {
+                didRateLimitRetry = true;
+                LOG("%s Rate limited (%s HTTP %d), waiting %llds for quota window reset",
+                    LogTag(), method, lastResp.status, (long long)((waitMs + 999) / 1000));
+                if (!sleepUntilGate(until)) return lastResp;
+                continue;
+            }
             LOG("%s Rate limited (%s HTTP %d), pausing API calls for %llds",
-                LogTag(), method, lastResp.status, (long long)(cooldownMs / 1000));
+                LogTag(), method, lastResp.status, (long long)((waitMs + 999) / 1000));
             return lastResp;
         }
         LOG("%s Timeout (%s attempt %d, HTTP %d), retrying",
             LogTag(), method, attempt + 1, lastResp.status);
+        if (attempt + 1 < kMaxAttempts) {
+            int baseMs = 1000 * (1 << attempt); // 1s, 2s, 4s, 8s
+            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
+            int delayMs = baseMs + jitter;
+            LOG("%s Backoff %s %s: attempt %d, waiting %dms",
+                LogTag(), method, path.c_str(), attempt + 2, delayMs);
+            if (!sleepUntilGate(ProviderSteadyNowMs() + delayMs)) return lastResp;
+        }
     }
     LOG("%s Retries exhausted for %s %s (HTTP %d)", LogTag(), method, path.c_str(), lastResp.status);
     return lastResp;
