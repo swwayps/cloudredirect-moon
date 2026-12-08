@@ -1377,20 +1377,34 @@ static void InvalidateBlobIndex(uint32_t accountId, uint32_t appId) {
 std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                                    const std::string& filename,
                                    bool* found,
-                                   const std::string& expectedShaHex) {
+                                   const std::string& expectedShaHex,
+                                   bool* transientError) {
     if (found) *found = false;
+    if (transientError) *transientError = false;
     
     std::string localPath = LocalBlobPath(accountId, appId, filename);
     if (localPath.empty()) return {}; // path traversal blocked
 
     InflightSyncScope guard;
     const bool cloudActive = guard && g_provider;
+    bool sawTransientError = false;
+    auto tryCloudDownload = [&](const std::string& path, std::vector<uint8_t>& out) -> bool {
+        if (g_provider->IsRateLimitCoolingDown()) {
+            sawTransientError = true;
+            return false;
+        }
+        auto st = g_provider->DownloadChecked(path, out);
+        if (st == ICloudProvider::DownloadStatus::Ok) return true;
+        if (st == ICloudProvider::DownloadStatus::Error || g_provider->IsRateLimitCoolingDown())
+            sawTransientError = true;
+        return false;
+    };
 
     // Account-scope: filename-addressed.
     if (cloudActive && appId == CloudIntercept::kAccountScopeAppId) {
         std::string cloudPath = CloudBlobPath(accountId, appId, filename);
         std::vector<uint8_t> data;
-        if (g_provider->Download(cloudPath, data)) {
+        if (tryCloudDownload(cloudPath, data)) {
             LOG("[CloudStorage] RetrieveBlob: fetched account-scope blob: %s (%zu bytes)",
                 filename.c_str(), data.size());
             const uint8_t* writeData = data.empty() ? nullptr : data.data();
@@ -1406,7 +1420,13 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             if (found) *found = true;
             return cached;
         }
-        LOG("[CloudStorage] RetrieveBlob: account-scope blob not found: %s", filename.c_str());
+        if (sawTransientError) {
+            if (transientError) *transientError = true;
+            LOG("[CloudStorage] RetrieveBlob: account-scope cloud temporarily unavailable: %s",
+                filename.c_str());
+        } else {
+            LOG("[CloudStorage] RetrieveBlob: account-scope blob not found: %s", filename.c_str());
+        }
         return {};
     }
 
@@ -1421,6 +1441,8 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             auto cit = cloud.state.files.find(filename);
             if (cit != cloud.state.files.end() && !cit->second.sha.empty())
                 shaHex = ShaToHex(cit->second.sha);
+        } else if (cloud.status == StateFetchStatus::FetchFailed) {
+            sawTransientError = true;
         }
         if (shaHex.empty()) {
             // Cloud state unavailable -> fall back to the local manifest cache.
@@ -1456,7 +1478,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
 
             // Fast path: use blob index to resolve actual path in one call.
             std::string resolved = ResolveBlobCloudPath(accountId, appId, filename);
-            if (!resolved.empty() && g_provider->Download(resolved, data)) {
+            if (!resolved.empty() && tryCloudDownload(resolved, data)) {
                 // Verify content SHA matches the manifest-expected hash.
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
@@ -1494,7 +1516,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             // Fallback: index miss or download failed -- try each path variant.
             // Skip cascading fallback probes while the provider is in a rate-limit cooldown.
             // 1. Canonical: blobs/{filename}/{sha}
-            if (!g_provider->IsRateLimitCoolingDown() && g_provider->Download(canonicalPath, data)) {
+            if (tryCloudDownload(canonicalPath, data)) {
                 // SHA verification: provider should serve content matching
                 // the SHA-addressed path. Mismatch indicates provider corruption or bug.
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
@@ -1518,7 +1540,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
 
             // 2. Legacy CAS layout: blobs/{sha} (from previous SHA-only CAS).
             std::string legacyShaPath = CloudBlobPathBySHA(accountId, appId, shaHex);
-            if (!g_provider->IsRateLimitCoolingDown() && g_provider->Download(legacyShaPath, data)) {
+            if (tryCloudDownload(legacyShaPath, data)) {
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
                     LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy CAS path %s: expected=%s actual=%s, rejecting",
@@ -1554,7 +1576,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
 
             // 3. Pre-CAS legacy: blobs/{filename}
             std::string legacyPath = CloudBlobPath(accountId, appId, filename);
-            if (!g_provider->IsRateLimitCoolingDown() && g_provider->Download(legacyPath, data)) {
+            if (tryCloudDownload(legacyPath, data)) {
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
                     LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy path %s: expected=%s actual=%s, rejecting",
@@ -1593,7 +1615,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             //    byte-identical by definition.
             std::string shaPath = ResolveBlobCloudPathBySHA(accountId, appId, shaHex);
             if (!shaPath.empty() && shaPath != canonicalPath &&
-                g_provider->Download(shaPath, data)) {
+                tryCloudDownload(shaPath, data)) {
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
                     LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on content-hash path %s: expected=%s actual=%s, rejecting",
@@ -1623,7 +1645,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             // No SHA in manifest -- try legacy filename path.
             std::string legacyPath = CloudBlobPath(accountId, appId, filename);
             std::vector<uint8_t> data;
-            if (g_provider->Download(legacyPath, data)) {
+            if (tryCloudDownload(legacyPath, data)) {
                 LOG("[CloudStorage] RetrieveBlob: fetched from legacy path (no manifest SHA): %s (%zu bytes)",
                     filename.c_str(), data.size());
                 const uint8_t* writeData = data.empty() ? nullptr : data.data();
@@ -1676,7 +1698,12 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             }
         }
         
-        LOG("[CloudStorage] RetrieveBlob: not found anywhere: %s", filename.c_str());
+        if (sawTransientError) {
+            if (transientError) *transientError = true;
+            LOG("[CloudStorage] RetrieveBlob: cloud temporarily unavailable: %s", filename.c_str());
+        } else {
+            LOG("[CloudStorage] RetrieveBlob: not found anywhere: %s", filename.c_str());
+        }
         return {};
     }
 

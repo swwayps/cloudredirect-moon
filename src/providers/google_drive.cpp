@@ -1192,9 +1192,12 @@ bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
             bool ok = false;
             try {
                 // CAS dedup: skip upload if blob already exists (mirrors native EResult-29).
-                if (CheckExists(item.path) == ExistsStatus::Exists) {
+                auto exists = CheckExists(item.path);
+                if (exists == ExistsStatus::Exists) {
                     dedupSkips.fetch_add(1, std::memory_order_relaxed);
                     ok = true;  // already durable; nothing to roll back
+                } else if (exists == ExistsStatus::Error && IsRateLimitCoolingDown()) {
+                    ok = false;
                 } else {
                     ok = Upload(item.path, item.data.data(), item.data.size());
                     if (ok) {
@@ -1262,23 +1265,23 @@ bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
     return true;
 }
 
-bool GoogleDriveProvider::Download(const std::string& path,
-                                    std::vector<uint8_t>& outData) {
+ICloudProvider::DownloadStatus GoogleDriveProvider::DownloadChecked(
+    const std::string& path, std::vector<uint8_t>& outData) {
     uint32_t accountId, appId;
     std::string relFilename;
     if (!ParsePath(path, accountId, appId, relFilename) || relFilename.empty()) {
         LOG("[GDriveProvider] Download: bad path '%s'", path.c_str());
-        return false;
+        return DownloadStatus::Missing;
     }
 
     std::string parentId, leafName;
     auto status = ResolvePath(accountId, appId, relFilename, parentId, leafName, /*create=*/false);
     if (status == LookupStatus::Missing) {
         LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
-        return false;
+        return DownloadStatus::Missing;
     }
     if (status != LookupStatus::Exists)
-        return false;
+        return DownloadStatus::Error;
 
     // Fast path: reuse cached fileId via cheap files.get (?alt=media) instead of
     // burning a costly files.list?q= query on every poll (e.g. 0/stats.json).
@@ -1289,11 +1292,11 @@ bool GoogleDriveProvider::Download(const std::string& path,
         if (cachedData.has_value()) {
             outData = std::move(cachedData.value());
             LOG("[GDriveProvider] Downloaded %s (%zu bytes)", path.c_str(), outData.size());
-            return true;
+            return DownloadStatus::Ok;
         }
         if (httpStatus != 404) {
             LOG("[GDriveProvider] Download FAILED %s", path.c_str());
-            return false;
+            return DownloadStatus::Error;
         }
         InvalidateFileChild(parentId, leafName);
     }
@@ -1302,22 +1305,33 @@ bool GoogleDriveProvider::Download(const std::string& path,
     auto findStatus = FindFileInFolderStatus(leafName, parentId, &fileId);
     if (findStatus == LookupStatus::Missing) {
         LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
-        return false;
+        return DownloadStatus::Missing;
     }
     if (findStatus != LookupStatus::Exists || fileId.empty()) {
         LOG("[GDriveProvider] Download FAILED %s", path.c_str());
-        return false;
+        return DownloadStatus::Error;
     }
 
-    auto data = DownloadFileById(fileId);
+    int httpStatus = 0;
+    auto data = DownloadFileById(fileId, &httpStatus);
     if (!data.has_value()) {
+        if (httpStatus == 404) {
+            InvalidateFileChild(parentId, leafName);
+            LOG("[GDriveProvider] Download: '%s' not found on Drive (404)", path.c_str());
+            return DownloadStatus::Missing;
+        }
         LOG("[GDriveProvider] Download FAILED %s", path.c_str());
-        return false;
+        return DownloadStatus::Error;
     }
 
     outData = std::move(data.value());
     LOG("[GDriveProvider] Downloaded %s (%zu bytes)", path.c_str(), outData.size());
-    return true;
+    return DownloadStatus::Ok;
+}
+
+bool GoogleDriveProvider::Download(const std::string& path,
+                                    std::vector<uint8_t>& outData) {
+    return DownloadChecked(path, outData) == DownloadStatus::Ok;
 }
 
 bool GoogleDriveProvider::Remove(const std::string& path) {

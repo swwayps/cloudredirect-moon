@@ -1972,7 +1972,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         LOG("[NS] CompleteBatch app=%u: inflight-sync scope refused entry (shutting down?)", appId);
         BatchTracker_Clear(accountId, appId, batch.batchId);
         ClearBatchCanonicalTokens(accountId, appId);
-        return PB::Writer();
+        return RpcResult(PB::Writer(), kEResultFail);
     }
 
     // Promote on background thread, PumpUntil it finishes (mirrors native YldUploadFiles).
@@ -2000,11 +2000,11 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         appId, (long long)promoteMs, *promoteOk ? 1 : 0);
     if (!*promoteOk) {
         LOG("[NS] CompleteBatch app=%u: staged promotion failed; "
-            "leaving CN unchanged (Steam re-uploads next sync)", appId);
+            "returning kEResultFail and leaving CN unchanged (Steam re-uploads next sync)", appId);
         PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
         BatchTracker_Clear(accountId, appId, batch.batchId);
         ClearBatchCanonicalTokens(accountId, appId);
-        return PB::Writer();
+        return RpcResult(PB::Writer(), kEResultFail);
     }
 
     // Advance the local CN/manifest now that the blobs are durable.

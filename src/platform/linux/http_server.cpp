@@ -513,12 +513,23 @@ static void HandleConnection(int clientFd) {
     
     // Download (GET) - use RetrieveBlob which fetches from cloud on cache miss
     bool found = false;
-    std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+    bool transientError = false;
+    std::vector<uint8_t> data = CloudStorage::RetrieveBlob(
+        accountId, appId, filename, &found, {}, &transientError);
     
     if (!found) {
-        LOG("[HttpServer] File not found (local or cloud): %s", filename.c_str());
-        const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        send(clientFd, resp, strlen(resp), 0);
+        if (transientError) {
+            LOG("[HttpServer] Cloud temporarily unavailable (503): %s", filename.c_str());
+            const char* resp =
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Retry-After: 30\r\n"
+                "Content-Length: 0\r\n\r\n";
+            send(clientFd, resp, strlen(resp), 0);
+        } else {
+            LOG("[HttpServer] File not found (local or cloud): %s", filename.c_str());
+            const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+            send(clientFd, resp, strlen(resp), 0);
+        }
         close(clientFd);
         return;
     }

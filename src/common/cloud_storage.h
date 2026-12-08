@@ -32,10 +32,13 @@ bool StoreBlobStaged(uint32_t accountId, uint32_t appId, uint64_t batchId,
 // Cloud-first when active; returns empty if not found.
 // Sets *found=true if the blob exists (even if 0 bytes).
 // expectedShaHex: cloud SHA; skip network if local cache matches.
+// Sets *transientError=true when retrieval failed due to transient cloud
+// unavailability (e.g. rate limit / network error) rather than confirmed absence.
 std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                                    const std::string& filename,
                                    bool* found = nullptr,
-                                   const std::string& expectedShaHex = {});
+                                   const std::string& expectedShaHex = {},
+                                   bool* transientError = nullptr);
 
 bool DeleteBlob(uint32_t accountId, uint32_t appId,
                 const std::string& filename);

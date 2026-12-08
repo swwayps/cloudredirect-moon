@@ -374,7 +374,9 @@ static void HandleClient(SOCKET client) {
         if (ParseBlobPath(path, "/download/", accountId, appId, filename)) {
             // Use RetrieveBlob which checks local cache first, then fetches from cloud on-demand
             bool found = false;
-            std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+            bool transientError = false;
+            std::vector<uint8_t> data = CloudStorage::RetrieveBlob(
+                accountId, appId, filename, &found, {}, &transientError);
 
             if (found) {
                 LOG("[HTTP] GET %s -> serving %zu bytes (app %u, file %s)",
@@ -396,6 +398,16 @@ static void HandleClient(SOCKET client) {
                     sent += n;
                 }
                 LOG("[HTTP] GET %s -> sent %zu/%zu bytes", path, sent, data.size());
+            } else if (transientError) {
+                LOG("[HTTP] GET %s -> 503 cloud temporarily unavailable (app %u, file %s)",
+                    path, appId, filename.c_str());
+                const char* resp503 =
+                    "HTTP/1.1 503 Service Unavailable\r\n"
+                    "Retry-After: 30\r\n"
+                    "Content-Length: 0\r\n"
+                    "Connection: close\r\n"
+                    "\r\n";
+                send(client, resp503, (int)strlen(resp503), 0);
             } else {
                 LOG("[HTTP] GET %s -> 404 blob not found (app %u, file %s)", path, appId, filename.c_str());
                 const char* resp404 =

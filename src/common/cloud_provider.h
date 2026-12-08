@@ -11,6 +11,7 @@
 class ICloudProvider {
 public:
     enum class ExistsStatus { Missing, Exists, Error };
+    enum class DownloadStatus { Ok, Missing, Error };
 
     virtual ~ICloudProvider() = default;
 
@@ -47,6 +48,14 @@ public:
 
     virtual bool Download(const std::string& path,
                           std::vector<uint8_t>& outData) = 0;
+
+    // Distinguishes genuine Missing (404) from transient Error (rate limit,
+    // network/5xx) so callers (e.g. HttpServer) can return 503 instead of 404.
+    virtual DownloadStatus DownloadChecked(const std::string& path,
+                                           std::vector<uint8_t>& outData) {
+        if (Download(path, outData)) return DownloadStatus::Ok;
+        return IsRateLimitCoolingDown() ? DownloadStatus::Error : DownloadStatus::Missing;
+    }
 
     virtual bool Remove(const std::string& path) = 0;
 

@@ -329,6 +329,62 @@ if(NOT WIN32)
     target_include_directories(linux_late_discovery_queue_tests PRIVATE src/platform/linux)
     target_link_libraries(linux_late_discovery_queue_tests PRIVATE pthread)
     add_test(NAME linux_late_discovery_queue_tests COMMAND linux_late_discovery_queue_tests)
+
+    add_executable(retrieve_blob_transient_tests
+        test/retrieve_blob_transient_tests.cpp
+        src/common/cloud_work_queue.cpp
+        src/common/cloud_storage.cpp
+        src/common/local_storage.cpp
+        src/common/local_metadata_store.cpp
+        src/common/legacy_metadata_cleanup.cpp
+        src/common/manifest_store.cpp
+        src/common/app_state.cpp
+        src/common/coop_yield.cpp
+        src/common/token_store.cpp
+        src/common/cloud_staging.cpp
+        src/common/pending_ops_journal.cpp
+        src/common/json.cpp
+        src/common/cloud_provider_base.cpp
+        src/common/sigv4.cpp
+        src/common/sha256_hmac.cpp
+        src/common/autocloud_scan.cpp
+        src/common/vdf.cpp
+        src/common/miniz.c
+        src/common/miniz_tdef.c
+        src/common/miniz_tinfl.c
+        src/common/miniz_zip.c
+        src/providers/google_drive.cpp
+        src/providers/onedrive.cpp
+        src/providers/local_disk_provider.cpp
+        src/providers/s3_provider.cpp
+        src/providers/r2_provider.cpp
+        src/platform/linux/log.cpp
+        src/platform/linux/platform_linux.cpp
+        src/platform/linux/file_util.cpp
+        src/platform/linux/http_util.cpp
+        src/platform/linux/http_transport_linux.cpp
+        src/platform/linux/token_store_linux.cpp
+    )
+    target_include_directories(retrieve_blob_transient_tests PRIVATE src/common src/providers src/platform/linux)
+    target_compile_definitions(retrieve_blob_transient_tests PRIVATE
+        MINIZ_NO_STDIO
+        CR_RELEASE_VERSION="${CR_RELEASE_VERSION}"
+        _GLIBCXX_USE_CXX11_ABI=0
+        _FILE_OFFSET_BITS=64
+    )
+    target_link_libraries(retrieve_blob_transient_tests PRIVATE pthread dl)
+    if(DEFINED DEPS64_PREFIX AND EXISTS "${DEPS64_PREFIX}/lib/libcurl.a")
+        target_include_directories(retrieve_blob_transient_tests PRIVATE "${DEPS64_PREFIX}/include")
+        target_link_libraries(retrieve_blob_transient_tests PRIVATE
+            "${DEPS64_PREFIX}/lib/libcurl.a"
+            "${DEPS64_PREFIX}/lib/libssl.a"
+            "${DEPS64_PREFIX}/lib/libcrypto.a"
+        )
+    else()
+        find_package(CURL REQUIRED)
+        target_link_libraries(retrieve_blob_transient_tests PRIVATE CURL::libcurl)
+    endif()
+    add_test(NAME retrieve_blob_transient_tests COMMAND retrieve_blob_transient_tests)
 endif()
 
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
