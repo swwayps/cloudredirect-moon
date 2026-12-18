@@ -541,6 +541,50 @@ static bool FunctionLoadsString(const uint8_t* code, size_t scan, const char* te
 }
 #endif
 
+#if defined(__aarch64__)
+// True when the first `scan` bytes at `code` hold an ADRP followed (directly
+// or through chained ADD #imm on the same register) by an address computation
+// that lands exactly on the NUL-terminated `text`. This is how AArch64 code
+// materializes .rodata string addresses.
+static bool FunctionLoadsString(const uint8_t* code, size_t scan, const char* text,
+                                uintptr_t steamBase, size_t steamSize)
+{
+    if (!CanReadMemory(code, scan + 4)) return false;
+    const size_t len = strlen(text) + 1;
+    uintptr_t track[32] = {};
+    bool valid[32] = {};
+    for (size_t i = 0; i + 4 <= scan; i += 4)
+    {
+        uint32_t w;
+        memcpy(&w, code + i, 4);
+        const uintptr_t pc = reinterpret_cast<uintptr_t>(code) + i;
+        if ((w & 0x1F000000u) == 0x10000000u) // ADRP Xd, page
+        {
+            const uint32_t immlo = (w >> 29) & 3u;
+            const uint32_t immhi = (w >> 5) & 0x7FFFFu;
+            int64_t imm = (int64_t)((immhi << 2) | immlo);
+            if (imm & (1 << 20)) imm -= (1 << 21);
+            track[w & 0x1F] = (pc & ~(uintptr_t)0xFFF) + (imm << 12);
+            valid[w & 0x1F] = true;
+        }
+        else if ((w & 0x7F800000u) == 0x11000000u) // ADD Xd, Xn, #imm12
+        {
+            const unsigned rd = w & 0x1F, rn = (w >> 5) & 0x1F;
+            if (!valid[rn]) continue;
+            track[rd] = track[rn] + ((w >> 10) & 0xFFFu);
+            valid[rd] = true;
+            const uintptr_t target = track[rd];
+            if (!IsWithinSteamclient(target, steamBase, steamSize) ||
+                !CanReadMemory(reinterpret_cast<const void*>(target), len))
+                continue;
+            if (memcmp(reinterpret_cast<const void*>(target), text, len) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+#endif
+
 static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr_t steamBase, size_t steamSize)
 {
     uintptr_t fn = reinterpret_cast<uintptr_t>(vtable[slotIndex]);
@@ -588,6 +632,31 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
     // method by what it reads. IsCloudEnabledForApp (slot 24 on steamrt64 build
     // 1794536281) checks the per-app cloud toggle map, then the app's
     // "ignoreexternalfiles" and "hidecloudui" UFS keys; no other slot loads both.
+    return FunctionLoadsString(p, 0x200, "ignoreexternalfiles", steamBase, steamSize) &&
+           FunctionLoadsString(p, 0x200, "hidecloudui", steamBase, steamSize);
+#elif defined(__aarch64__)
+    // Pattern C (AArch64): BIsAppCloudEnabled(uint32 appId) entry sequence
+    // (verified against steamrtarm64/steamclient.so slot 24):
+    //   +0:  a9bc7bfd  stp x29, x30, [sp, #-0x40]!
+    //   +4:  910003fd  mov x29, sp
+    //   +8:  a90153f3  stp x19, x20, [sp, #0x10]
+    //   +12: aa0003f4  mov x20, x0            (this)
+    //   +16: 2a0103f3  mov w19, w1            (appId)
+    //   +20: 34xxxxxx  cbz w1, <notfound>    (null check on appId)
+    //   +24: b9430282  ldr w2, [x20, #0x300] (RB-tree sentinel)
+    //   +28: 3100045f  cmn w2, #1
+    if (p[0x00] == 0xFD && p[0x01] == 0x7B && p[0x02] == 0xBC && p[0x03] == 0xA9 &&
+        p[0x04] == 0xFD && p[0x05] == 0x03 && p[0x06] == 0x00 && p[0x07] == 0x91 &&
+        p[0x08] == 0xF3 && p[0x09] == 0x53 && p[0x0A] == 0x01 && p[0x0B] == 0xA9 &&
+        p[0x0C] == 0xF4 && p[0x0D] == 0x03 && p[0x0E] == 0x00 && p[0x0F] == 0xAA &&
+        p[0x10] == 0xF3 && p[0x11] == 0x03 && p[0x12] == 0x01 && p[0x13] == 0x2A &&
+        (p[0x14] & 0x1F) == 0x01 && p[0x16] == 0x00 && p[0x17] == 0x34 &&
+        p[0x18] == 0x82 && p[0x19] == 0x02 && p[0x1A] == 0x43 && p[0x1B] == 0xB9 &&
+        p[0x1C] == 0x5F && p[0x1D] == 0x04 && p[0x1E] == 0x00 && p[0x1F] == 0x31)
+        return true;
+
+    // aarch64: same string-based identification as x86-64 above; the compiler
+    // materializes rodata addresses with ADRP + ADD #imm, so match those.
     return FunctionLoadsString(p, 0x200, "ignoreexternalfiles", steamBase, steamSize) &&
            FunctionLoadsString(p, 0x200, "hidecloudui", steamBase, steamSize);
 #else
