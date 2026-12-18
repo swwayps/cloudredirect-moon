@@ -63,19 +63,20 @@ static const uint8_t kWriterM[] = {
     1,1,1,1,1, 1,1, 1,1, 1,1
 };
 
-// msgCtor (0x269ab00): 3-arg CProtoBufMsgBase ctor (includes mov ecx, 0x1be at +0x26
-// distinguishing it from the 2-arg ctor).
+// msgCtor: 3-arg CProtoBufMsgBase ctor (includes `mov ecx, imm32` for __LINE__
+// right after `mov [rdi], rax`, distinguishing it from the 2-arg ctor while
+// tolerating line-number shifts across Steam builds).
 static const uint8_t kCtorB[] = {
     0x55, 0x66,0x0F,0xEF,0xC0, 0x81,0xCE,0x00,0x00,0x00,0x80,
     0x41,0xB9,0x01,0x00,0x00,0x00, 0x53,
     0x48,0x8D,0x05,0,0,0,0, 0x48,0x89,0xFB, 0x45,0x31,0xC0,
-    0x48,0x83,0xEC,0x08, 0x48,0x89,0x07, 0xB9,0xBE,0x01,0x00,0x00
+    0x48,0x83,0xEC,0x08, 0x48,0x89,0x07, 0xB9,0,0,0,0
 };
 static const uint8_t kCtorM[] = {
     1, 1,1,1,1, 1,1,1,1,1,1,
     1,1,1,1,1,1, 1,
     1,1,1,0,0,0,0, 1,1,1, 1,1,1,
-    1,1,1,1, 1,1,1, 1,1,1,1,1
+    1,1,1,1, 1,1,1, 1,0,0,0,0
 };
 
 // msgInit (0x269c020): push rbx; cmp qword [rdi+0x38], 0; mov rbx, rdi; je +0x1c
@@ -122,23 +123,46 @@ static constexpr size_t WRITER_STOLEN   = 6;
 static constexpr size_t WRITER_RESUME   = WRITER_PROLOGUE + WRITER_STOLEN;
 #endif
 
+static void* ScanSigRange(uintptr_t start, size_t probeLen,
+                          const uint8_t* b, const uint8_t* m, size_t len) {
+    if (probeLen < len) return nullptr;
+    const uint8_t* s = reinterpret_cast<const uint8_t*>(start);
+    const uint8_t* last = s + probeLen - len;
+    for (; s <= last; ++s) {
+        bool ok = true;
+        for (size_t i = 0; i < len; ++i)
+            if (m[i] && s[i] != b[i]) { ok = false; break; }
+        if (ok) return const_cast<uint8_t*>(s);
+    }
+    return nullptr;
+}
+
 static void* ScanSig(uintptr_t base, size_t size, const uint8_t* b, const uint8_t* m, size_t len) {
     if (size < len) return nullptr;
     const uintptr_t endAddr = base + size;
     const size_t step = 0x10000;
+    const size_t pageStep = 0x1000;
     for (uintptr_t chunk = base; chunk < endAddr; chunk += step) {
         size_t chunkLen = (endAddr - chunk > step) ? step : (endAddr - chunk);
         size_t probeLen = (chunk + chunkLen + len <= endAddr) ? (chunkLen + len) : chunkLen;
         if (probeLen < len) continue;
-        if (!SafeMem::CanRead(reinterpret_cast<const void*>(chunk), probeLen))
+        if (SafeMem::CanRead(reinterpret_cast<const void*>(chunk), probeLen)) {
+            if (void* hit = ScanSigRange(chunk, probeLen, b, m, len))
+                return hit;
             continue;
-        const uint8_t* s = reinterpret_cast<const uint8_t*>(chunk);
-        const uint8_t* last = s + probeLen - len;
-        for (; s <= last; ++s) {
-            bool ok = true;
-            for (size_t i = 0; i < len; ++i)
-                if (m[i] && s[i] != b[i]) { ok = false; break; }
-            if (ok) return const_cast<uint8_t*>(s);
+        }
+        // Fallback to per-page checks so readable pages before a PROT_NONE gap are still scanned.
+        uintptr_t chunkEnd = chunk + chunkLen;
+        for (uintptr_t pg = chunk; pg < chunkEnd; pg += pageStep) {
+            size_t pgLen = (chunkEnd - pg > pageStep) ? pageStep : (chunkEnd - pg);
+            size_t pgProbe = (pg + pgLen + len <= endAddr) ? (pgLen + len) : pgLen;
+            if (pgProbe >= len && SafeMem::CanRead(reinterpret_cast<const void*>(pg), pgProbe)) {
+                if (void* hit = ScanSigRange(pg, pgProbe, b, m, len))
+                    return hit;
+            } else if (pgLen >= len && SafeMem::CanRead(reinterpret_cast<const void*>(pg), pgLen)) {
+                if (void* hit = ScanSigRange(pg, pgLen, b, m, len))
+                    return hit;
+            }
         }
     }
     return nullptr;
@@ -229,32 +253,69 @@ static bool BuildTrampoline(uint8_t* hookPoint) {
 }
 
 // Helper: safely find a pointer-sized word `val` in [base, base+size).
+static uintptr_t FindWordInRange(uintptr_t base, uintptr_t rangeStart, size_t rangeLen,
+                                 uintptr_t val, uintptr_t skipAddr, bool requireZeroBefore) {
+    const size_t ptrSz = sizeof(uintptr_t);
+    if (rangeLen < ptrSz) return 0;
+    uintptr_t start = (rangeStart + ptrSz - 1) & ~(ptrSz - 1);
+    uintptr_t limit = (rangeStart + rangeLen) & ~(ptrSz - 1);
+    for (uintptr_t addr = start; addr < limit; addr += ptrSz) {
+        if (addr == skipAddr) continue;
+        if (*reinterpret_cast<const uintptr_t*>(addr) == val) {
+            if (requireZeroBefore) {
+                if (addr < base + ptrSz) continue;
+                if (!SafeMem::CanRead(reinterpret_cast<const void*>(addr - ptrSz), ptrSz))
+                    continue;
+                if (*reinterpret_cast<const uintptr_t*>(addr - ptrSz) != 0)
+                    continue;
+            }
+            return addr;
+        }
+    }
+    return 0;
+}
+
 static uintptr_t FindWordSafe(uintptr_t base, size_t size, uintptr_t val,
                               uintptr_t skipAddr = 0, bool requireZeroBefore = false) {
     const uintptr_t endAddr = base + size;
     const size_t step = 0x10000;
+    const size_t pageStep = 0x1000;
     const size_t ptrSz = sizeof(uintptr_t);
 
     for (uintptr_t chunk = base; chunk < endAddr; chunk += step) {
         size_t chunkLen = (endAddr - chunk > step) ? step : (endAddr - chunk);
-        if (chunkLen < ptrSz * 2) continue;
-        if (!SafeMem::CanRead(reinterpret_cast<const void*>(chunk), chunkLen))
+        if (chunkLen < ptrSz) continue;
+        if (SafeMem::CanRead(reinterpret_cast<const void*>(chunk), chunkLen)) {
+            if (uintptr_t hit = FindWordInRange(base, chunk, chunkLen, val, skipAddr, requireZeroBefore))
+                return hit;
             continue;
-        uintptr_t start = (chunk + ptrSz - 1) & ~(ptrSz - 1);
-        uintptr_t limit = (chunk + chunkLen) & ~(ptrSz - 1);
-        for (uintptr_t addr = start; addr < limit; addr += ptrSz) {
-            if (addr == skipAddr) continue;
-            if (*reinterpret_cast<const uintptr_t*>(addr) == val) {
-                if (requireZeroBefore) {
-                    if (addr < base + ptrSz) continue;
-                    if (!SafeMem::CanRead(reinterpret_cast<const void*>(addr - ptrSz), ptrSz))
-                        continue;
-                    if (*reinterpret_cast<const uintptr_t*>(addr - ptrSz) != 0)
-                        continue;
-                }
-                return addr;
-            }
         }
+        uintptr_t chunkEnd = chunk + chunkLen;
+        for (uintptr_t pg = chunk; pg < chunkEnd; pg += pageStep) {
+            size_t pgLen = (chunkEnd - pg > pageStep) ? pageStep : (chunkEnd - pg);
+            if (pgLen < ptrSz || !SafeMem::CanRead(reinterpret_cast<const void*>(pg), pgLen))
+                continue;
+            if (uintptr_t hit = FindWordInRange(base, pg, pgLen, val, skipAddr, requireZeroBefore))
+                return hit;
+        }
+    }
+    return 0;
+}
+
+static uintptr_t FindBytesInRange(uintptr_t base, uintptr_t rangeStart, size_t probeLen,
+                                  const char* needle, size_t needleLen, bool skipPrecededByI) {
+    if (probeLen < needleLen) return 0;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(rangeStart);
+    const uint8_t* last = p + probeLen - needleLen;
+    while (p <= last) {
+        const uint8_t* hit = static_cast<const uint8_t*>(
+            memchr(p, needle[0], static_cast<size_t>(last - p) + 1));
+        if (!hit) break;
+        if (memcmp(hit, needle, needleLen) == 0) {
+            if (!skipPrecededByI || hit == reinterpret_cast<const uint8_t*>(base) || *(hit - 1) != 'I')
+                return reinterpret_cast<uintptr_t>(hit);
+        }
+        p = hit + 1;
     }
     return 0;
 }
@@ -263,23 +324,27 @@ static uintptr_t FindBytesSafe(uintptr_t base, size_t size, const char* needle,
                                size_t needleLen, bool skipPrecededByI = false) {
     const uintptr_t endAddr = base + size;
     const size_t step = 0x10000;
+    const size_t pageStep = 0x1000;
     for (uintptr_t chunk = base; chunk < endAddr; chunk += step) {
         size_t chunkLen = (endAddr - chunk > step) ? step : (endAddr - chunk);
         size_t probeLen = (chunk + chunkLen + needleLen <= endAddr) ? (chunkLen + needleLen) : chunkLen;
         if (probeLen < needleLen) continue;
-        if (!SafeMem::CanRead(reinterpret_cast<const void*>(chunk), probeLen))
+        if (SafeMem::CanRead(reinterpret_cast<const void*>(chunk), probeLen)) {
+            if (uintptr_t hit = FindBytesInRange(base, chunk, probeLen, needle, needleLen, skipPrecededByI))
+                return hit;
             continue;
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(chunk);
-        const uint8_t* last = p + probeLen - needleLen;
-        while (p <= last) {
-            const uint8_t* hit = static_cast<const uint8_t*>(
-                memchr(p, needle[0], static_cast<size_t>(last - p) + 1));
-            if (!hit) break;
-            if (memcmp(hit, needle, needleLen) == 0) {
-                if (!skipPrecededByI || hit == reinterpret_cast<const uint8_t*>(base) || *(hit - 1) != 'I')
-                    return reinterpret_cast<uintptr_t>(hit);
+        }
+        uintptr_t chunkEnd = chunk + chunkLen;
+        for (uintptr_t pg = chunk; pg < chunkEnd; pg += pageStep) {
+            size_t pgLen = (chunkEnd - pg > pageStep) ? pageStep : (chunkEnd - pg);
+            size_t pgProbe = (pg + pgLen + needleLen <= endAddr) ? (pgLen + needleLen) : pgLen;
+            if (pgProbe >= needleLen && SafeMem::CanRead(reinterpret_cast<const void*>(pg), pgProbe)) {
+                if (uintptr_t hit = FindBytesInRange(base, pg, pgProbe, needle, needleLen, skipPrecededByI))
+                    return hit;
+            } else if (pgLen >= needleLen && SafeMem::CanRead(reinterpret_cast<const void*>(pg), pgLen)) {
+                if (uintptr_t hit = FindBytesInRange(base, pg, pgLen, needle, needleLen, skipPrecededByI))
+                    return hit;
             }
-            p = hit + 1;
         }
     }
     return 0;

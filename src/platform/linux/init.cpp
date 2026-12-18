@@ -633,7 +633,7 @@ static void* DeferredInitThread(void*)
     DebugLog("[CR] DeferredInit: starting\n");
 
     // Memory scanning during DoInit uses SafeMem::CanRead (kernel-validated
-    // write to /dev/null) rather than a process-wide sigsetjmp/siglongjmp
+    // pipe probe) rather than a process-wide sigsetjmp/siglongjmp
     // handler, which can trigger glibc __longjmp_chk aborts if another thread
     // faults concurrently.
     DoInit();

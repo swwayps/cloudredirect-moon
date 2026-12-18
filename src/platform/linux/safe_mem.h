@@ -8,36 +8,86 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace SafeMem {
 
-// Probe readability via write() to /dev/null. The kernel validates the user
-// buffer and returns EFAULT without delivering SIGSEGV, and it is allowed
-// inside pressure-vessel / seccomp sandboxes where process_vm_readv may not be.
+// Probe readability via writev() into a non-blocking pipe (1 byte per page).
+// Unlike /dev/null (whose Linux write_null() returns count without reading user
+// memory), pipe writes call copy_from_user() and fail with EFAULT on unmapped
+// or PROT_NONE pages without delivering SIGSEGV, while remaining allowed inside
+// pressure-vessel / seccomp sandboxes.
 inline bool CanRead(const void* addr, size_t len) {
     if (!addr || len == 0) return false;
-    static std::once_flag s_once;
-    static int s_devnull = -1;
-    std::call_once(s_once, []() {
-        s_devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    });
-    if (s_devnull < 0) return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr);
+    if (len - 1 > UINTPTR_MAX - start) return false;
+    const uintptr_t lastByte = start + len - 1;
 
-    const uint8_t* p = static_cast<const uint8_t*>(addr);
-    size_t remaining = len;
-    while (remaining > 0) {
-        size_t chunk = remaining > 0x100000 ? 0x100000 : remaining;
-        ssize_t n;
+    static std::mutex s_pipeMutex;
+    static int s_pipeFds[2] = {-1, -1};
+    static uintptr_t s_pageSize = 4096;
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps > 0 && (ps & (ps - 1)) == 0) {
+            s_pageSize = static_cast<uintptr_t>(ps);
+        }
+        if (pipe2(s_pipeFds, O_CLOEXEC | O_NONBLOCK) != 0) {
+            s_pipeFds[0] = -1;
+            s_pipeFds[1] = -1;
+        }
+    });
+    if (s_pipeFds[0] < 0 || s_pipeFds[1] < 0) return false;
+
+    const uintptr_t pageMask = ~(s_pageSize - 1);
+    const uintptr_t firstPage = start & pageMask;
+    const uintptr_t lastPage = lastByte & pageMask;
+
+    std::lock_guard<std::mutex> lock(s_pipeMutex);
+    constexpr int kMaxIov = 64;
+    struct iovec iov[kMaxIov];
+    uint8_t drain[kMaxIov];
+
+    uintptr_t cur = firstPage;
+    for (;;) {
+        int count = 0;
+        bool done = false;
+        while (count < kMaxIov) {
+            iov[count].iov_base = reinterpret_cast<void*>(cur);
+            iov[count].iov_len = 1;
+            ++count;
+            if (cur == lastPage) {
+                done = true;
+                break;
+            }
+            cur += s_pageSize;
+        }
+
+        ssize_t written;
         do {
-            n = write(s_devnull, p, chunk);
-        } while (n < 0 && errno == EINTR);
-        if (n != static_cast<ssize_t>(chunk))
+            written = writev(s_pipeFds[1], iov, count);
+        } while (written < 0 && errno == EINTR);
+
+        if (written > 0) {
+            ssize_t toDrain = written;
+            while (toDrain > 0) {
+                ssize_t r;
+                do {
+                    r = read(s_pipeFds[0], drain, static_cast<size_t>(toDrain));
+                } while (r < 0 && errno == EINTR);
+                if (r <= 0) break;
+                toDrain -= r;
+            }
+        }
+
+        if (written != static_cast<ssize_t>(count)) {
             return false;
-        p += chunk;
-        remaining -= chunk;
+        }
+        if (done) {
+            return true;
+        }
     }
-    return true;
 }
 
 // Safely copy `len` bytes from `src` into `dst` after probing readability.

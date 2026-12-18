@@ -323,6 +323,13 @@ if(NOT WIN32)
     target_link_libraries(linux_init_stop_tests PRIVATE pthread)
     add_test(NAME linux_init_stop_tests COMMAND linux_init_stop_tests)
 
+    add_executable(safe_mem_tests
+        test/safe_mem_tests.cpp
+    )
+    target_include_directories(safe_mem_tests PRIVATE src/platform/linux)
+    target_link_libraries(safe_mem_tests PRIVATE pthread)
+    add_test(NAME safe_mem_tests COMMAND safe_mem_tests)
+
     add_executable(linux_late_discovery_queue_tests
         test/linux_late_discovery_queue_tests.cpp
     )

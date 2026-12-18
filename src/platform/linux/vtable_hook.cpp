@@ -41,7 +41,7 @@ static uintptr_t g_scanLabeledMax = 0;
 // non-final pass logs as a warning instead of a hard error.
 static bool g_scanRetryPending = false;
 
-// Probe readability via write() to /dev/null. Used before g_readableRanges is populated.
+// Probe readability via SafeMem::CanRead. Used before g_readableRanges is populated.
 static bool CanReadMemory(const void* addr, size_t len);
 
 // Walk backward page-by-page to find ELF magic (true load base).
@@ -190,7 +190,7 @@ uintptr_t VtableHook::FindSteamclient(size_t& outSize)
     return base;
 }
 
-// Safe memory probe using SafeMem::CanRead (write() to /dev/null -- avoids SIGSEGV)
+// Safe memory probe using SafeMem::CanRead (kernel-validated pipe probe -- avoids SIGSEGV)
 static bool CanReadMemory(const void* addr, size_t len)
 {
     return SafeMem::CanRead(addr, len);
